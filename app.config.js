@@ -41,7 +41,7 @@ module.exports = ({ config }) => ({
     versionCode: 1,
     adaptiveIcon: {
       foregroundImage: './assets/adaptive-icon.png',
-      backgroundColor: '#0f0f0f',
+      backgroundColor: '#1a0800',
     },
     permissions: [
       'CAMERA',
