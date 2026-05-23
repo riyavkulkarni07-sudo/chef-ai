@@ -1,455 +1,602 @@
 // app/(app)/dish-ingredients.tsx
-// Shown between dish-variants and cooking-session.
-// Makes one pre_session API call — gets ingredient list scaled to servings.
-// User reviews ingredients, marks missing ones, picks substitutes.
-// Tapping "Start cooking" stores substitution notes and navigates to cooking-session.
-//
-// Session counter: NOT touched here. try_start_session fires inside cooking-session.
-// Rate limit: applies (prevents abuse), but pre_session bypasses session counter.
+// Ingredient confirmation — "Before we start cooking"
+// Design: purple for missing, orange for substituted, dish-specific cookware defaults,
+//         substitution sheet shows AI-suggested substitutes from prefetch.
 
-import React, { useEffect, useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useRef, useEffect } from 'react';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity,
-  ActivityIndicator, Alert,
+  Animated, Modal, Pressable, ActivityIndicator,
+  StatusBar, TextInput,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { supabase } from '../../src/services/supabase';
+import { useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSessionStore } from '../../src/stores/sessionStore';
 import { useUserStore } from '../../src/stores/userStore';
+import { getDishById } from '../../src/data/dishCatalog';
+import type { Dish } from '../../src/types';
 
-// ─── Types ────────────────────────────────────────────────────────────────────
+const BG       = '#0E0F12';
+const CARD     = 'rgba(255,255,255,0.03)';
+const BORDER   = 'rgba(255,255,255,0.07)';
+const ORANGE   = '#FF8A3D';
+const ORANGE_D = '#D96A1D';
+const ORANGE_BG= 'rgba(255,138,61,0.12)';
+const ORANGE_BD= 'rgba(255,138,61,0.3)';
+const TEXT     = '#F5F1EA';
+const TEXT_DIM = 'rgba(255,255,255,0.5)';
+const DIM3     = 'rgba(255,255,255,0.3)';
+const GREEN    = '#50C878';
+const PURPLE   = '#A050FF';
+const SUPABASE_URL = process.env.EXPO_PUBLIC_SUPABASE_URL;
 
-interface Ingredient {
-  name: string;
-  quantity: string;       // already scaled to servings by Claude
-  essential: boolean;     // false = dish works with a substitute
-  substitutes: string[];  // practical alternatives
+const ALL_EQUIPMENT = ['Gas stove', 'Electric stove', 'Induction', 'Cast iron pan', 'Nonstick pan', 'Wok'];
+
+// Derive sensible equipment defaults from dish properties
+function getEquipmentDefaults(dish: Dish | undefined): Set<string> {
+  const defaults = new Set<string>(['Gas stove']);
+  if (!dish) { defaults.add('Nonstick pan'); return defaults; }
+  const tags = (dish.tags ?? []).join(' ').toLowerCase();
+  const cats = dish.category.join(' ').toLowerCase();
+  if (tags.includes('wok') || cats.includes('chinese') || cats.includes('thai') || tags.includes('stir-fry')) {
+    defaults.add('Wok');
+  } else if (tags.includes('cast iron') || tags.includes('bbq') || tags.includes('grilled') || tags.includes('charcoal')) {
+    defaults.add('Cast iron pan');
+  } else {
+    defaults.add('Nonstick pan');
+  }
+  return defaults;
 }
 
-// ─── Component ────────────────────────────────────────────────────────────────
+// Derive AI notes from dish + equipment
+function getAINotes(dish: Dish | undefined, equipment: Set<string>): string[] {
+  const notes: string[] = ['Guidance adapts to your cookware and substitutions.'];
+  const tags = (dish?.tags ?? []).join(' ').toLowerCase();
+  if (tags.includes('curry') || tags.includes('sauce')) {
+    notes.push('Sauce consistency is monitored — ChefAI will tell you when to reduce or add liquid.');
+  }
+  if (equipment.has('Induction')) {
+    notes.push('Induction heats evenly — timing cues will be adjusted accordingly.');
+  } else if (equipment.has('Gas stove')) {
+    notes.push('Gas stove? ChefAI watches for hot spots and adjusts flame guidance.');
+  }
+  if (equipment.has('Cast iron pan')) {
+    notes.push('Cast iron retains heat longer — ChefAI will factor that into timing.');
+  }
+  return notes.slice(0, 3);
+}
+
+type IngStatus = 'have' | 'missing' | 'substituted';
+
+interface IngredientRow {
+  name: string;
+  quantity: string;
+  essential: boolean;
+  substitutes: string[];
+  status: IngStatus;
+  substituteChosen?: string;
+}
+
+function SparkleOrb() {
+  const pulse = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    const a = Animated.loop(Animated.sequence([
+      Animated.timing(pulse, { toValue: 1.15, duration: 1250, useNativeDriver: true }),
+      Animated.timing(pulse, { toValue: 1,    duration: 1250, useNativeDriver: true }),
+    ]));
+    a.start();
+    return () => a.stop();
+  }, []);
+  return (
+    <Animated.View style={[styles.sparkle, { transform: [{ scale: pulse }] }]}>
+      <Text style={{ fontSize: 11, color: ORANGE }}>✦</Text>
+    </Animated.View>
+  );
+}
+
+function StatusMark({ status }: { status: IngStatus }) {
+  const color = status === 'have' ? GREEN : status === 'substituted' ? ORANGE : PURPLE;
+  const bg    = status === 'have' ? 'rgba(80,200,120,0.15)' : status === 'substituted' ? ORANGE_BG : 'rgba(160,80,255,0.12)';
+  const icon  = status === 'have' ? '✓' : status === 'substituted' ? '⇄' : '!';
+  return (
+    <View style={[styles.statusMark, { backgroundColor: bg }]}>
+      <Text style={{ color, fontSize: 11, fontWeight: '700' }}>{icon}</Text>
+    </View>
+  );
+}
 
 export default function DishIngredientsScreen() {
   const router = useRouter();
-  const { profile } = useUserStore();
-  const selectedVariant  = useSessionStore(s => s.selectedVariant);
-  const servings         = useSessionStore(s => s.servings);
+  const insets = useSafeAreaInsets();
 
-  const [ingredients, setIngredients]   = useState<Ingredient[]>([]);
-  const [loading, setLoading]           = useState(true);
-  const [loadError, setLoadError]       = useState(false);
-  // Ingredient names the user has marked as "I don't have this"
-  const [missingSet, setMissingSet]     = useState<Set<string>>(new Set());
-  // Which ingredient's substitute list is expanded
-  const [expandedSub, setExpandedSub]   = useState<string | null>(null);
-  // Chosen substitutes: { "original name": "substitute text" }
-  const [selectedSubs, setSelectedSubs] = useState<Record<string, string>>({});
+  const {
+    selectedVariant, customRecipe, prefetchedIngredients,
+    ingredientsPrefetchState, servings, setServings, setSubstitutionNote,
+    setIngredientsPrefetchState, clearPrefetchedIngredients,
+  } = useSessionStore();
+  const profile = useUserStore(s => s.profile);
 
-  const abortRef = useRef<AbortController | null>(null);
+  const dish = selectedVariant ? getDishById(selectedVariant.dishId) : undefined;
 
-  // ─── Load ingredients from Claude ─────────────────────────────────────────
+  // Start equipment defaults from dish properties
+  const [equipment, setEquipment] = useState<Set<string>>(() => getEquipmentDefaults(dish));
 
+  // All ingredients start as 'have' — user marks what they're missing
+  const [ingredients, setIngredients] = useState<IngredientRow[]>([]);
+
+  // Reset equipment defaults when dish changes (user navigated to different dish)
   useEffect(() => {
-    if (!selectedVariant) {
-      // Should never happen — dish-variants always sets this first
-      router.back();
-      return;
+    setEquipment(getEquipmentDefaults(dish));
+  }, [dish?.id]);
+
+  // Keep ingredients in sync with prefetched data
+  useEffect(() => {
+    if (!prefetchedIngredients || prefetchedIngredients.length === 0) return;
+    setIngredients(
+      prefetchedIngredients.map((ing: any) => ({
+        name:              ing.name ?? '',
+        quantity:          ing.quantity ?? '',
+        essential:         ing.essential ?? true,
+        substitutes:       Array.isArray(ing.substitutes) ? ing.substitutes : [],
+        status:            'have' as IngStatus,
+        substituteChosen:  undefined,
+      }))
+    );
+  }, [prefetchedIngredients]);
+
+  const [starting, setStarting] = useState(false);
+
+  // Substitution sheet state
+  const [subSheetFor, setSubSheetFor] = useState<IngredientRow | null>(null);
+  const [customSubText, setCustomSubText] = useState('');
+  const sheetY = useRef(new Animated.Value(900)).current;
+
+  useFocusEffect(useCallback(() => { setStarting(false); }, []));
+
+
+  // WARMUP: fire lightweight pings to chef-ai, tts, and stt edge functions
+  // when this screen mounts. The user takes 15-30s reading ingredients —
+  // more than enough to warm all three Deno functions before cooking starts.
+  // This eliminates cold-start latency (400-900ms) on the first real call.
+  useEffect(() => {
+    const token = useUserStore.getState().accessToken;
+    if (!token || !SUPABASE_URL) return;
+
+    const warmup = async () => {
+      // Ping chef-ai with a minimal no-op payload
+      fetch(`${SUPABASE_URL}/functions/v1/chef-ai`, {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body:    JSON.stringify({ trigger_type: 'warmup', stream: false }),
+      }).catch(() => {}); // fire and forget — we don't care about the response
+
+      // Ping tts with a silent warmup (empty string — edge fn should return early)
+      fetch(`${SUPABASE_URL}/functions/v1/tts`, {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body:    JSON.stringify({ text: '', warmup: true }),
+      }).catch(() => {});
+
+      // Ping stt with a warmup flag
+      fetch(`${SUPABASE_URL}/functions/v1/stt`, {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body:    JSON.stringify({ warmup: true }),
+      }).catch(() => {});
+
+      console.log('[dish-ingredients] warmup pings sent to chef-ai, tts, stt');
+    };
+
+    void warmup();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []); // only runs once on mount
+
+  // Auto-retry prefetch if idle on focus
+  useFocusEffect(useCallback(() => {
+    if (selectedVariant && !customRecipe && ingredientsPrefetchState === 'idle') {
+      void retryPrefetch();
     }
-    fetchIngredients();
-    return () => { abortRef.current?.abort(); };
-  }, []);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedVariant?.variantId, ingredientsPrefetchState]));
 
-  const fetchIngredients = useCallback(async () => {
-    setLoading(true);
-    setLoadError(false);
-
+  const retryPrefetch = useCallback(async () => {
+    if (!selectedVariant) return;
+    const token = useUserStore.getState().accessToken;
+    if (!token || !SUPABASE_URL) return;
+    clearPrefetchedIngredients();
+    setIngredients([]);
+    setIngredientsPrefetchState('loading');
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) { router.replace('/(auth)/login'); return; }
-
-      abortRef.current = new AbortController();
-
-      const res = await fetch(
-        `${process.env.EXPO_PUBLIC_SUPABASE_URL}/functions/v1/chef-ai`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${session.access_token}`,
-          },
-          body: JSON.stringify({
-            trigger_type:     'pre_session',
-            stream:           false,
-            session_id:       null,
-            session_history:  [],
-            recipe_steps:     [],
-            step_index:       0,
-            pre_session_request: {
-              dish:          selectedVariant!.label,
-              variant:       selectedVariant!.variantId,
-              region:        selectedVariant!.region,
-              servings,
-              dietary_needs: profile?.dietary_needs ?? '',
-            },
-          }),
-          signal: abortRef.current.signal,
-        }
-      );
-
+      const res = await fetch(`${SUPABASE_URL}/functions/v1/chef-ai`, {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({
+          trigger_type: 'prefetch_ingredients',
+          dish_id: selectedVariant!.dishId,
+          variant_id: selectedVariant!.variantId,
+          recipe_name: selectedVariant!.label,
+          servings: servings ?? 1,
+          skill_level: profile?.skill_level ?? 'intermediate',
+          dietary_needs: profile?.dietary_needs ?? '',
+          cooking_state: null, response_mode: 'normal', stream: false,
+        }),
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-
       if (Array.isArray(data.ingredients) && data.ingredients.length > 0) {
-        setIngredients(data.ingredients as Ingredient[]);
+        useSessionStore.getState().setPrefetchedIngredients(data.ingredients);
+        setIngredientsPrefetchState('done');
       } else {
-        // Claude returned no ingredients — skip straight to cooking
-        console.warn('pre_session returned no ingredients — skipping to cooking-session');
-        router.replace('/(app)/cooking-session');
+        setIngredientsPrefetchState('error');
       }
-    } catch (err: any) {
-      if (err.name === 'AbortError') return;
-      console.warn('dish-ingredients fetch failed:', err);
-      setLoadError(true);
-    } finally {
-      setLoading(false);
+    } catch {
+      setIngredientsPrefetchState('error');
     }
-  }, [selectedVariant, servings, profile, router]);
+  }, [selectedVariant, servings, profile, clearPrefetchedIngredients, setIngredientsPrefetchState]);
 
-  // ─── Toggle missing ────────────────────────────────────────────────────────
-
-  const toggleMissing = useCallback((name: string) => {
-    setMissingSet(prev => {
-      const next = new Set(prev);
-      if (next.has(name)) {
-        next.delete(name);
-        // Clear any chosen substitute when marking as "have it"
-        setSelectedSubs(subs => { const { [name]: _, ...rest } = subs; return rest; });
-        setExpandedSub(e => e === name ? null : e);
-      } else {
-        next.add(name);
-        // Auto-expand substitutes when marking as missing
-        setExpandedSub(name);
-      }
-      return next;
-    });
-  }, []);
-
-  // ─── Choose substitute ─────────────────────────────────────────────────────
-
-  const chooseSubstitute = useCallback((ingredientName: string, sub: string) => {
-    setSelectedSubs(prev => ({ ...prev, [ingredientName]: sub }));
-    setExpandedSub(null);
-  }, []);
-
-  // ─── Start cooking ─────────────────────────────────────────────────────────
-
-  const handleStartCooking = useCallback(() => {
-    // Essential ingredients missing with no substitute selected
-    const blockers = ingredients.filter(ing =>
-      ing.essential &&
-      missingSet.has(ing.name) &&
-      !selectedSubs[ing.name]
-    );
-
-    if (blockers.length > 0) {
-      Alert.alert(
-        'Missing key ingredients',
-        `${blockers.map(b => b.name).join(', ')} ${blockers.length === 1 ? 'is' : 'are'} ` +
-        `essential. ChefAI will still guide you, but the dish may turn out differently.`,
-        [
-          { text: 'Go back', style: 'cancel' },
-          { text: 'Start anyway', onPress: navigateToSession },
-        ]
-      );
-      return;
+  const scaleQty = useCallback((qty: string): string => {
+    const srv = servings ?? 1;
+    if (srv === 1) return qty;
+    const match = qty.match(/^([\d.]+)\s*(.*)/);
+    if (match) {
+      const scaled = Math.round(parseFloat(match[1]) * srv * 10) / 10;
+      return `${scaled}${match[2] ? ' ' + match[2] : ''}`;
     }
-    navigateToSession();
-  }, [ingredients, missingSet, selectedSubs]);
+    return qty;
+  }, [servings]);
 
-  const navigateToSession = useCallback(() => {
-    // Build substitution note — Claude reads this to adjust guidance
-    const note = Object.entries(selectedSubs)
-      .map(([orig, sub]) => `${orig} → ${sub}`)
-      .join('; ');
-    useSessionStore.getState().setSubstitutionNote(note || null);
-    router.push('/(app)/cooking-session');
-  }, [selectedSubs, router]);
+  const toggleIngredient = (name: string) => {
+    setIngredients(prev => prev.map(ing =>
+      ing.name === name
+        ? { ...ing, status: ing.status === 'have' ? 'missing' : 'have', substituteChosen: undefined }
+        : ing
+    ));
+  };
 
-  // ─── Computed ─────────────────────────────────────────────────────────────
+  const openSubSheet = (ing: IngredientRow) => {
+    setSubSheetFor(ing);
+    setCustomSubText('');
+    Animated.spring(sheetY, { toValue: 0, useNativeDriver: true, speed: 18, bounciness: 4 }).start();
+  };
 
-  const missingCount          = missingSet.size;
-  const essentialMissingCount = ingredients.filter(
-    ing => ing.essential && missingSet.has(ing.name)
-  ).length;
+  const closeSubSheet = () => {
+    Animated.timing(sheetY, { toValue: 900, duration: 260, useNativeDriver: true }).start(() => setSubSheetFor(null));
+  };
 
-  // ─── States ───────────────────────────────────────────────────────────────
+  const applySubstitute = (substitute: string) => {
+    if (!subSheetFor) return;
+    setIngredients(prev => prev.map(ing =>
+      ing.name === subSheetFor.name
+        ? { ...ing, status: 'substituted', substituteChosen: substitute }
+        : ing
+    ));
+    setSubstitutionNote(`${subSheetFor.name} substituted with ${substitute}`);
+    closeSubSheet();
+  };
 
-  if (loading) {
-    return (
-      <View style={styles.center}>
-        <ActivityIndicator size="large" color="#fff" />
-        <Text style={styles.loadingText}>
-          Getting ingredients for {servings} {servings === 1 ? 'person' : 'people'}...
-        </Text>
-      </View>
-    );
-  }
-
-  if (loadError) {
-    return (
-      <View style={styles.center}>
-        <Text style={styles.errorEmoji}>⚠</Text>
-        <Text style={styles.errorTitle}>Could not load ingredients</Text>
-        <Text style={styles.errorBody}>Check your connection and try again.</Text>
-        <TouchableOpacity style={styles.retryBtn} onPress={fetchIngredients}>
-          <Text style={styles.retryBtnText}>Try again</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={styles.skipBtn}
-          onPress={() => router.push('/(app)/cooking-session')}
-        >
-          <Text style={styles.skipBtnText}>Skip — start cooking</Text>
-        </TouchableOpacity>
-      </View>
-    );
-  }
-
-  // ─── Render ───────────────────────────────────────────────────────────────
+  const isLoading  = ingredientsPrefetchState === 'loading';
+  const isError    = ingredientsPrefetchState === 'error';
+  const isCustom   = !!customRecipe && !selectedVariant;
+  const title      = selectedVariant?.label ?? customRecipe?.title ?? 'Your recipe';
+  const subtitle   = selectedVariant?.region ? `${title} · ${selectedVariant.region}` : title;
+  const aiNotes    = getAINotes(dish, equipment);
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.root, { paddingTop: insets.top }]}>
+      <StatusBar barStyle="light-content" backgroundColor={BG} />
+
+      {/* Substitution sheet */}
+      {subSheetFor && (
+        <Pressable style={styles.sheetBackdrop} onPress={closeSubSheet}>
+          <Animated.View style={[styles.sheet, { transform: [{ translateY: sheetY }] }]}>
+            <Pressable onPress={() => {}}>
+              <View style={styles.sheetHandle} />
+              <View style={styles.sheetHeader}>
+                <View>
+                  <Text style={styles.sheetEyebrow}>No {subSheetFor.name}?</Text>
+                  <Text style={styles.sheetTitle}>We can still make it work.</Text>
+                </View>
+                <TouchableOpacity style={styles.sheetCloseBtn} onPress={closeSubSheet}>
+                  <Text style={{ color: DIM3, fontSize: 16 }}>✕</Text>
+                </TouchableOpacity>
+              </View>
+
+              {/* AI-suggested substitutes */}
+              {subSheetFor.substitutes.length > 0 ? (
+                <>
+                  <Text style={styles.sheetSectionLabel}>SUGGESTED</Text>
+                  {subSheetFor.substitutes.map((sub, i) => (
+                    <TouchableOpacity
+                      key={i}
+                      style={styles.subOption}
+                      onPress={() => applySubstitute(sub)}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.subOptionText}>{sub}</Text>
+                      <Text style={{ color: ORANGE, fontSize: 14 }}>→</Text>
+                    </TouchableOpacity>
+                  ))}
+                  <View style={styles.sheetDivider} />
+                </>
+              ) : null}
+
+              {/* Custom substitute */}
+              <Text style={styles.sheetSectionLabel}>ENTER YOUR OWN</Text>
+              <TextInput
+                style={styles.sheetInput}
+                value={customSubText}
+                onChangeText={setCustomSubText}
+                placeholder={`What do you have instead of ${subSheetFor.name}?`}
+                placeholderTextColor="rgba(255,255,255,0.25)"
+              />
+              <TouchableOpacity
+                style={[styles.sheetConfirmBtn, !customSubText.trim() && styles.sheetConfirmBtnOff]}
+                onPress={() => customSubText.trim() && applySubstitute(customSubText.trim())}
+                disabled={!customSubText.trim()}
+              >
+                <Text style={styles.sheetConfirmText}>Use this substitute</Text>
+              </TouchableOpacity>
+            </Pressable>
+          </Animated.View>
+        </Pressable>
+      )}
+
       <ScrollView
-        contentContainerStyle={styles.content}
+        contentContainerStyle={[styles.scroll, { paddingBottom: insets.bottom + 100 }]}
         showsVerticalScrollIndicator={false}
       >
-
         {/* Header */}
         <View style={styles.header}>
-          <Text style={styles.dishName}>{selectedVariant?.label}</Text>
-          <Text style={styles.servingsNote}>
-            For {servings} {servings === 1 ? 'person' : 'people'}
-          </Text>
-          <Text style={styles.instruction}>
-            Tap anything you don't have — we'll find a replacement.
-          </Text>
+          <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
+            <Text style={styles.backIcon}>←</Text>
+          </TouchableOpacity>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.headerTitle}>Before we start cooking</Text>
+            <Text style={styles.headerSub}>{subtitle}</Text>
+          </View>
         </View>
 
-        {/* Missing summary */}
-        {missingCount > 0 && (
-          <View style={[
-            styles.summaryBanner,
-            essentialMissingCount > 0 ? styles.bannerWarn : styles.bannerOk,
-          ]}>
-            <Text style={[
-              styles.summaryText,
-              essentialMissingCount > 0 ? styles.summaryTextWarn : styles.summaryTextOk,
-            ]}>
-              {missingCount} missing
-              {essentialMissingCount > 0
-                ? ` — ${essentialMissingCount} essential, pick a substitute below`
-                : ' — all substitutable'}
+        {/* Servings */}
+        <View style={styles.card}>
+          <View style={styles.servingsRow}>
+            <View>
+              <Text style={styles.cardLabel}>Servings</Text>
+              <Text style={styles.cardSub}>Quantities adjust automatically</Text>
+            </View>
+            <View style={styles.servingsControl}>
+              <TouchableOpacity style={styles.servingsBtn} onPress={() => setServings(Math.max(1, (servings ?? 1) - 1))}>
+                <Text style={styles.servingsBtnText}>−</Text>
+              </TouchableOpacity>
+              <Text style={styles.servingsNum}>{servings ?? 1}</Text>
+              <TouchableOpacity style={styles.servingsBtn} onPress={() => setServings(Math.min(10, (servings ?? 1) + 1))}>
+                <Text style={styles.servingsBtnText}>+</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+
+        {/* Ingredients */}
+        <Text style={styles.sectionLabel}>INGREDIENTS</Text>
+
+        {isLoading && (
+          <View style={styles.loadingRow}>
+            <ActivityIndicator size="small" color={ORANGE} />
+            <Text style={styles.loadingText}>Preparing your list…</Text>
+          </View>
+        )}
+
+        {ingredientsPrefetchState === 'idle' && !isLoading && !isCustom && (
+          <View style={styles.loadingRow}>
+            <ActivityIndicator size="small" color={ORANGE} />
+            <Text style={styles.loadingText}>Loading ingredients…</Text>
+          </View>
+        )}
+
+        {isError && !isLoading && (
+          <View style={[styles.card, styles.errorCard]}>
+            <Text style={styles.errorTitle}>Could not load ingredients</Text>
+            <Text style={styles.errorSub}>
+              ChefAI may be warming up. You can still cook — or tap to retry.
+            </Text>
+            <TouchableOpacity style={styles.retryBtn} onPress={retryPrefetch} activeOpacity={0.85}>
+              <Text style={styles.retryBtnText}>Retry</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {isCustom && !isLoading && (
+          <View style={[styles.card, styles.customCard]}>
+            <Text style={styles.customCardText}>
+              Your recipe is ready. ChefAI will guide you through each step in real time.
             </Text>
           </View>
         )}
 
-        {/* Ingredient list */}
-        <View style={styles.list}>
-          {ingredients.map((ing, i) => {
-            const isMissing  = missingSet.has(ing.name);
-            const isExpanded = expandedSub === ing.name;
-            const chosenSub  = selectedSubs[ing.name];
-
-            return (
-              <View key={i}>
-
-                {/* Main ingredient row */}
-                <TouchableOpacity
-                  style={[styles.row, isMissing && styles.rowMissing]}
-                  onPress={() => toggleMissing(ing.name)}
-                  activeOpacity={0.75}
-                >
-                  <View style={[
-                    styles.dot,
-                    isMissing ? styles.dotMissing : styles.dotHave,
-                  ]} />
-
-                  <View style={styles.rowInfo}>
-                    <View style={styles.rowNameRow}>
-                      <Text style={[
-                        styles.ingName,
-                        isMissing && styles.ingNameMissing,
-                      ]}>
-                        {chosenSub ?? ing.name}
-                      </Text>
-                      {chosenSub && (
-                        <View style={styles.subBadge}>
-                          <Text style={styles.subBadgeText}>sub</Text>
-                        </View>
-                      )}
-                    </View>
-                    <Text style={styles.ingQty}>{ing.quantity}</Text>
-                  </View>
-
-                  <View style={styles.rowRight}>
-                    {!ing.essential && (
-                      <Text style={styles.optTag}>Optional</Text>
-                    )}
-                    {isMissing && ing.substitutes.length > 0 && (
-                      <Text style={styles.subHint}>
-                        {isExpanded ? '▲' : '▼'} swap
-                      </Text>
-                    )}
-                    <Text style={[
-                      styles.check,
-                      isMissing ? styles.checkMissing : styles.checkHave,
-                    ]}>
-                      {isMissing ? '✗' : '✓'}
+        {ingredients.length > 0 && !isLoading && (
+          <View style={styles.ingList}>
+            {ingredients.map(ing => (
+              <TouchableOpacity
+                key={ing.name}
+                style={[
+                  styles.ingRow,
+                  ing.status === 'have'        && styles.ingRowHave,
+                  ing.status === 'missing'     && styles.ingRowMissing,
+                  ing.status === 'substituted' && styles.ingRowSub,
+                ]}
+                onPress={() => {
+                  if (ing.status === 'substituted') return; // tap sub button to change
+                  toggleIngredient(ing.name);
+                }}
+                activeOpacity={0.8}
+              >
+                <StatusMark status={ing.status} />
+                <View style={{ flex: 1 }}>
+                  <Text style={[
+                    styles.ingName,
+                    ing.status === 'have'        && { color: TEXT },
+                    ing.status === 'substituted' && { color: ORANGE },
+                    ing.status === 'missing'     && { color: 'rgba(160,80,255,0.9)' },
+                  ]}>
+                    {ing.status === 'substituted' ? ing.substituteChosen : ing.name}
+                  </Text>
+                  {ing.status === 'substituted' && (
+                    <Text style={styles.ingSubNote}>instead of {ing.name}</Text>
+                  )}
+                  {ing.status === 'missing' && !ing.essential && (
+                    <Text style={styles.ingMissingNote}>
+                      No {ing.name.toLowerCase()}? We'll adapt.
                     </Text>
-                  </View>
-                </TouchableOpacity>
-
-                {/* Substitutes panel */}
-                {isMissing && isExpanded && ing.substitutes.length > 0 && (
-                  <View style={styles.subsPanel}>
-                    <Text style={styles.subsPanelTitle}>Use instead:</Text>
-                    {ing.substitutes.map((sub, si) => (
-                      <TouchableOpacity
-                        key={si}
-                        style={[
-                          styles.subOption,
-                          chosenSub === sub && styles.subOptionActive,
-                        ]}
-                        onPress={() => chooseSubstitute(ing.name, sub)}
-                      >
-                        <Text style={[
-                          styles.subOptionText,
-                          chosenSub === sub && styles.subOptionTextActive,
-                        ]}>
-                          {sub}
-                        </Text>
-                        {chosenSub === sub && (
-                          <Text style={styles.subOptionCheck}>✓</Text>
-                        )}
-                      </TouchableOpacity>
-                    ))}
-                    <TouchableOpacity
-                      style={styles.noSubOption}
-                      onPress={() => {
-                        setExpandedSub(null);
-                        setSelectedSubs(prev => {
-                          const { [ing.name]: _, ...rest } = prev;
-                          return rest;
-                        });
-                      }}
-                    >
-                      <Text style={styles.noSubText}>I'll manage without it</Text>
-                    </TouchableOpacity>
-                  </View>
+                  )}
+                </View>
+                <Text style={styles.ingQty}>{scaleQty(ing.quantity)}</Text>
+                {ing.status === 'missing' && (
+                  <TouchableOpacity
+                    style={styles.subBtn}
+                    onPress={() => openSubSheet(ing)}
+                  >
+                    <Text style={styles.subBtnText}>Sub →</Text>
+                  </TouchableOpacity>
                 )}
+              </TouchableOpacity>
+            ))}
+          </View>
+        )}
 
-                {/* Essential with no substitutes */}
-                {isMissing && ing.essential && ing.substitutes.length === 0 && (
-                  <View style={styles.noSubsNote}>
-                    <Text style={styles.noSubsNoteText}>
-                      Essential — no direct substitute. ChefAI will guide you.
-                    </Text>
-                  </View>
-                )}
-
-              </View>
-            );
-          })}
+        {/* Equipment */}
+        <Text style={[styles.sectionLabel, { marginTop: 24 }]}>COOKING SETUP</Text>
+        <View style={styles.equipGrid}>
+          {ALL_EQUIPMENT.map(item => (
+            <TouchableOpacity
+              key={item}
+              style={[styles.equipChip, equipment.has(item) && styles.equipChipOn]}
+              onPress={() => {
+                setEquipment(prev => {
+                  const next = new Set(prev);
+                  next.has(item) ? next.delete(item) : next.add(item);
+                  return next;
+                });
+              }}
+              activeOpacity={0.8}
+            >
+              <Text style={[styles.equipChipText, equipment.has(item) && styles.equipChipTextOn]}>
+                {item}
+              </Text>
+            </TouchableOpacity>
+          ))}
         </View>
 
-        <View style={{ height: 100 }} />
+        {/* AI notes */}
+        <View style={[styles.card, styles.aiCard, { marginTop: 20 }]}>
+          <View style={styles.aiCardHeader}>
+            <SparkleOrb />
+            <Text style={styles.aiCardTitle}>ChefAI will adjust for your setup</Text>
+          </View>
+          {aiNotes.map((note, i) => (
+            <View key={i} style={styles.aiNoteRow}>
+              <View style={styles.aiNoteDot} />
+              <Text style={styles.aiNoteText}>{note}</Text>
+            </View>
+          ))}
+        </View>
       </ScrollView>
 
-      {/* Fixed bottom start button */}
-      <View style={styles.startBar}>
-        <TouchableOpacity style={styles.startBtn} onPress={handleStartCooking}>
-          <Text style={styles.startBtnText}>
-            {missingCount === 0
-              ? "Got everything — let's cook →"
-              : `Start with ${missingCount} substitution${missingCount !== 1 ? 's' : ''} →`}
-          </Text>
+      {/* CTA */}
+      <View style={[styles.ctaWrap, { paddingBottom: insets.bottom + 12 }]}>
+        <TouchableOpacity
+          style={[styles.ctaBtn, starting && styles.ctaBtnOff]}
+          onPress={() => { setStarting(true); router.push('/(app)/cooking-session'); }}
+          disabled={starting}
+          activeOpacity={0.9}
+        >
+          {starting
+            ? <ActivityIndicator size="small" color={BG} />
+            : <Text style={styles.ctaBtnText}>Ready to Cook</Text>
+          }
         </TouchableOpacity>
       </View>
     </View>
   );
 }
 
-// ─── Styles ───────────────────────────────────────────────────────────────────
-
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#0f0f0f' },
-  content:   { padding: 20 },
+  root:   { flex: 1, backgroundColor: BG },
+  scroll: { paddingHorizontal: 20, paddingTop: 4 },
 
-  center:       { flex: 1, backgroundColor: '#0f0f0f', alignItems: 'center', justifyContent: 'center', padding: 32 },
-  loadingText:  { color: '#888', fontSize: 14, marginTop: 16, textAlign: 'center' },
-  errorEmoji:   { fontSize: 36, marginBottom: 12 },
-  errorTitle:   { color: '#fff', fontSize: 16, fontWeight: '600', marginBottom: 6 },
-  errorBody:    { color: '#888', fontSize: 13, marginBottom: 24, textAlign: 'center' },
-  retryBtn:     { backgroundColor: '#222', borderRadius: 10, paddingVertical: 12, paddingHorizontal: 28, marginBottom: 12, borderWidth: 1, borderColor: '#333' },
-  retryBtnText: { color: '#fff', fontSize: 14, fontWeight: '500' },
-  skipBtn:      { paddingVertical: 10 },
-  skipBtnText:  { color: '#555', fontSize: 13 },
+  header:      { flexDirection: 'row', alignItems: 'flex-start', gap: 12, paddingTop: 16, paddingBottom: 20 },
+  backBtn:     { width: 36, height: 36, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.05)', borderWidth: 1, borderColor: BORDER, alignItems: 'center', justifyContent: 'center' },
+  backIcon:    { color: TEXT_DIM, fontSize: 18 },
+  headerTitle: { fontSize: 20, fontWeight: '700', color: TEXT },
+  headerSub:   { fontSize: 12, color: DIM3, marginTop: 3 },
 
-  header:       { marginBottom: 16 },
-  dishName:     { fontSize: 20, fontWeight: '700', color: '#fff', marginBottom: 4 },
-  servingsNote: { fontSize: 13, color: '#60a5fa', marginBottom: 6 },
-  instruction:  { fontSize: 13, color: '#666', lineHeight: 20 },
+  card:        { backgroundColor: CARD, borderRadius: 20, borderWidth: 1, borderColor: BORDER, padding: 16, marginBottom: 10, shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.18, shadowRadius: 8, elevation: 2 },
+  errorCard:   { borderColor: 'rgba(255,80,60,0.2)', backgroundColor: 'rgba(255,80,60,0.05)', alignItems: 'center', paddingVertical: 24 },
+  errorTitle:  { color: TEXT, fontSize: 14, fontWeight: '600', marginBottom: 6 },
+  errorSub:    { color: TEXT_DIM, fontSize: 12, textAlign: 'center', lineHeight: 18, marginBottom: 16 },
+  retryBtn:    { backgroundColor: '#D96A1D', borderRadius: 14, paddingHorizontal: 20, paddingVertical: 10 },
+  retryBtnText:{ color: BG, fontSize: 13, fontWeight: '700' },
+  customCard:  { backgroundColor: 'rgba(52,211,153,0.05)', borderColor: 'rgba(52,211,153,0.15)' },
+  customCardText:{ color: 'rgba(52,211,153,0.9)', fontSize: 13, lineHeight: 20 },
 
-  summaryBanner:    { borderRadius: 10, padding: 12, marginBottom: 16 },
-  bannerWarn:       { backgroundColor: '#1a0e00', borderWidth: 1, borderColor: '#3a2200' },
-  bannerOk:         { backgroundColor: '#0a1a0a', borderWidth: 1, borderColor: '#1a3a1a' },
-  summaryText:      { fontSize: 13, fontWeight: '500' },
-  summaryTextWarn:  { color: '#fbbf24' },
-  summaryTextOk:    { color: '#34d399' },
+  servingsRow:    { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  cardLabel:      { color: TEXT, fontSize: 14, fontWeight: '600' },
+  cardSub:        { color: DIM3, fontSize: 12, marginTop: 2 },
+  servingsControl:{ flexDirection: 'row', alignItems: 'center', gap: 16 },
+  servingsBtn:    { width: 32, height: 32, borderRadius: 16, backgroundColor: 'rgba(255,255,255,0.06)', borderWidth: 1, borderColor: BORDER, alignItems: 'center', justifyContent: 'center' },
+  servingsBtnText:{ color: TEXT_DIM, fontSize: 18, lineHeight: 22 },
+  servingsNum:    { color: ORANGE, fontSize: 24, fontWeight: '700', minWidth: 28, textAlign: 'center' },
 
-  list: { gap: 2 },
+  sectionLabel: { fontSize: 11, fontWeight: '700', color: DIM3, letterSpacing: 1.5, marginBottom: 10 },
 
-  row: {
-    flexDirection: 'row', alignItems: 'center', gap: 12,
-    backgroundColor: '#161616', borderRadius: 10, borderWidth: 1,
-    borderColor: '#222', padding: 14, marginBottom: 2,
-  },
-  rowMissing: { borderColor: '#3a2200', backgroundColor: '#110d00' },
+  loadingRow:  { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 20 },
+  loadingText: { color: TEXT_DIM, fontSize: 13 },
 
-  dot:        { width: 8, height: 8, borderRadius: 4, flexShrink: 0 },
-  dotHave:    { backgroundColor: '#34d399' },
-  dotMissing: { backgroundColor: '#f87171' },
+  ingList:      { gap: 6 },
+  ingRow:       { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: CARD, borderRadius: 16, borderWidth: 1, borderColor: BORDER, paddingHorizontal: 14, paddingVertical: 12 },
+  ingRowHave:   { borderColor: 'rgba(80,200,120,0.12)' },
+  ingRowMissing:{ backgroundColor: 'rgba(160,80,255,0.05)', borderColor: 'rgba(160,80,255,0.2)' },
+  ingRowSub:    { backgroundColor: ORANGE_BG, borderColor: ORANGE_BD, shadowColor: '#FF8A3D', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.1, shadowRadius: 8, elevation: 1 },
+  statusMark:   { width: 24, height: 24, borderRadius: 12, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
+  ingName:      { fontSize: 14, fontWeight: '600', color: 'rgba(255,255,255,0.5)' },
+  ingSubNote:   { fontSize: 11, color: TEXT_DIM, marginTop: 2 },
+  ingMissingNote:{ fontSize: 11, color: 'rgba(160,80,255,0.65)', marginTop: 2 },
+  ingQty:       { color: DIM3, fontSize: 12 },
+  subBtn:       { backgroundColor: ORANGE_BG, borderWidth: 1, borderColor: ORANGE_BD, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 5 },
+  subBtnText:   { color: ORANGE, fontSize: 11, fontWeight: '600' },
 
-  rowInfo:    { flex: 1 },
-  rowNameRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 2 },
-  ingName:    { fontSize: 14, fontWeight: '500', color: '#fff' },
-  ingNameMissing: { color: '#888' },
-  ingQty:     { fontSize: 12, color: '#555' },
+  equipGrid:       { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  equipChip:       { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999, backgroundColor: CARD, borderWidth: 1, borderColor: BORDER },
+  equipChipOn:     { backgroundColor: ORANGE_BG, borderColor: ORANGE_BD },
+  equipChipText:   { color: DIM3, fontSize: 13, fontWeight: '500' },
+  equipChipTextOn: { color: ORANGE },
 
-  subBadge:     { backgroundColor: '#2a1a4a', borderRadius: 4, paddingHorizontal: 5, paddingVertical: 1 },
-  subBadgeText: { fontSize: 10, color: '#a78bfa', fontWeight: '600' },
+  aiCard:       { backgroundColor: 'rgba(255,138,61,0.05)', borderColor: 'rgba(255,138,61,0.12)', shadowColor: '#FF8A3D', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.08, shadowRadius: 16, elevation: 2 },
+  aiCardHeader: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12 },
+  aiCardTitle:  { color: ORANGE, fontSize: 14, fontWeight: '700' },
+  sparkle:      { width: 22, height: 22, borderRadius: 11, backgroundColor: ORANGE_BG, borderWidth: 1, borderColor: 'rgba(255,138,61,0.25)', alignItems: 'center', justifyContent: 'center' },
+  aiNoteRow:    { flexDirection: 'row', alignItems: 'flex-start', gap: 8, marginBottom: 8 },
+  aiNoteDot:    { width: 5, height: 5, borderRadius: 3, backgroundColor: 'rgba(255,138,61,0.5)', marginTop: 6, flexShrink: 0 },
+  aiNoteText:   { color: TEXT_DIM, fontSize: 12, lineHeight: 18, flex: 1 },
 
-  rowRight: { alignItems: 'flex-end', gap: 2 },
-  optTag:   { fontSize: 10, color: '#555', fontStyle: 'italic' },
-  subHint:  { fontSize: 11, color: '#60a5fa' },
-  check:    { fontSize: 14, fontWeight: '700' },
-  checkHave:   { color: '#34d399' },
-  checkMissing:{ color: '#f87171' },
+  ctaWrap:      { position: 'absolute', bottom: 0, left: 0, right: 0, paddingHorizontal: 20, paddingTop: 12, backgroundColor: 'rgba(14,15,18,0.97)' },
+  ctaBtn:       { backgroundColor: ORANGE_D, borderRadius: 20, paddingVertical: 16, alignItems: 'center', shadowColor: ORANGE, shadowOffset: { width: 0, height: 6 }, shadowOpacity: 0.42, shadowRadius: 24, elevation: 10 },
+  ctaBtnOff:    { opacity: 0.6 },
+  ctaBtnText:   { color: BG, fontSize: 16, fontWeight: '800', letterSpacing: 0.3 },
 
-  subsPanel:      { backgroundColor: '#0f0f0f', borderWidth: 1, borderColor: '#2a2a2a', borderRadius: 10, padding: 12, marginBottom: 2, gap: 6 },
-  subsPanelTitle: { fontSize: 11, color: '#666', fontWeight: '600', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 4 },
-
-  subOption:       { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: '#161616', borderRadius: 8, borderWidth: 1, borderColor: '#222', padding: 12 },
-  subOptionActive: { borderColor: '#4f46e5', backgroundColor: '#1a1635' },
-  subOptionText:   { color: '#aaa', fontSize: 13, flex: 1 },
-  subOptionTextActive: { color: '#a78bfa' },
-  subOptionCheck:  { color: '#a78bfa', fontSize: 14, fontWeight: '700' },
-
-  noSubOption: { paddingVertical: 8, alignItems: 'center' },
-  noSubText:   { color: '#555', fontSize: 12 },
-
-  noSubsNote:     { backgroundColor: '#1a0000', borderWidth: 1, borderColor: '#3a0000', borderRadius: 8, padding: 10, marginBottom: 2 },
-  noSubsNoteText: { color: '#f87171', fontSize: 12, lineHeight: 18 },
-
-  startBar:    { padding: 16, paddingBottom: 36, borderTopWidth: 1, borderTopColor: '#1a1a1a', backgroundColor: '#0f0f0f' },
-  startBtn:    { backgroundColor: '#fff', borderRadius: 14, paddingVertical: 16, alignItems: 'center' },
-  startBtnText:{ color: '#000', fontSize: 15, fontWeight: '700' },
+  // Substitution sheet
+  sheetBackdrop:  { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.65)', zIndex: 50, justifyContent: 'flex-end' },
+  sheet:          { borderTopLeftRadius: 28, borderTopRightRadius: 28, backgroundColor: 'rgba(18,20,26,0.99)', borderWidth: 1, borderColor: BORDER, borderBottomWidth: 0, padding: 20, paddingBottom: 36 },
+  sheetHandle:    { width: 40, height: 4, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.12)', alignSelf: 'center', marginBottom: 20 },
+  sheetHeader:    { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 20 },
+  sheetEyebrow:   { fontSize: 11, fontWeight: '700', color: 'rgba(255,138,61,0.7)', letterSpacing: 1.5, textTransform: 'uppercase', marginBottom: 4 },
+  sheetTitle:     { fontSize: 18, fontWeight: '700', color: TEXT },
+  sheetCloseBtn:  { width: 30, height: 30, borderRadius: 15, backgroundColor: 'rgba(255,255,255,0.05)', alignItems: 'center', justifyContent: 'center' },
+  sheetSectionLabel: { fontSize: 11, fontWeight: '700', color: DIM3, letterSpacing: 1.5, marginBottom: 10 },
+  subOption:      { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: CARD, borderRadius: 16, borderWidth: 1, borderColor: BORDER, paddingHorizontal: 14, paddingVertical: 14, marginBottom: 8 },
+  subOptionText:  { color: TEXT, fontSize: 14, fontWeight: '500' },
+  sheetDivider:   { height: 1, backgroundColor: 'rgba(255,255,255,0.06)', marginVertical: 16 },
+  sheetInput:     { backgroundColor: 'rgba(255,255,255,0.05)', borderRadius: 14, borderWidth: 1, borderColor: BORDER, color: TEXT, fontSize: 14, padding: 14, marginBottom: 14 },
+  sheetConfirmBtn:    { backgroundColor: ORANGE_D, borderRadius: 16, paddingVertical: 14, alignItems: 'center' },
+  sheetConfirmBtnOff: { opacity: 0.35 },
+  sheetConfirmText:   { color: BG, fontSize: 15, fontWeight: '700' },
 });

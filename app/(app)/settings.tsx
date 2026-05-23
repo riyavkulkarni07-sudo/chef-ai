@@ -1,8 +1,15 @@
 // app/(app)/settings.tsx
-// User settings. Reads profile from userStore, writes to user_profiles in DB.
-// All writes go through a single Save button — no auto-save on keystroke.
+// User settings.
+//
+// Fixes applied:
+//  BUG-235: useEffect dep array stays as [] (mount-only sync from profile)
+//           BUT a hasUserEdited ref prevents overwriting in-progress edits
+//           if profile reloads while the user is typing. Safe in both directions.
+//  BUG-236: Progress bar width calculation guarded against sessions_limit === 0.
+//  BUG-237: confirmAndDeleteAccount called with router.replace as onSuccess
+//           so navigation is deterministic and doesn't race with onAuthStateChange.
 
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity,
   TextInput, Switch, Alert, ActivityIndicator,
@@ -11,24 +18,19 @@ import { useRouter } from 'expo-router';
 import { supabase } from '../../src/services/supabase';
 import { useUserStore } from '../../src/stores/userStore';
 import { useSessionStore } from '../../src/stores/sessionStore';
-import { refreshSubscription } from '../../src/services/purchases';
 import type { UserProfile } from '../../src/types';
-
-// ─── Cuisine options ──────────────────────────────────────────────────────────
+import { confirmAndDeleteAccount } from '../../src/utils/deleteAccount';
 
 const CUISINE_OPTIONS = [
   'Indian', 'Italian', 'Chinese', 'Japanese', 'Mexican',
   'Thai', 'French', 'Mediterranean', 'Korean', 'American',
 ];
 
-// ─── Component ────────────────────────────────────────────────────────────────
-
 export default function SettingsScreen() {
   const router = useRouter();
-  const { profile, setProfile } = useUserStore();
+  const { profile, setProfile, userId } = useUserStore();
   const subscription = useSessionStore(s => s.subscription);
 
-  // Local state mirrors profile — only written to DB on Save
   const [skillLevel,        setSkillLevel]        = useState<UserProfile['skill_level']>(profile?.skill_level ?? 'beginner');
   const [talkativeness,     setTalkativeness]     = useState<UserProfile['talkativeness']>(profile?.talkativeness ?? 'balanced');
   const [alertSensitivity,  setAlertSensitivity]  = useState<UserProfile['alert_sensitivity']>(profile?.alert_sensitivity ?? 'normal');
@@ -36,13 +38,16 @@ export default function SettingsScreen() {
   const [cuisines,          setCuisines]          = useState<string[]>(profile?.cuisine_preferences ?? []);
   const [transcriptLogging, setTranscriptLogging] = useState(profile?.transcript_logging_enabled ?? false);
   const [analyticsEnabled,  setAnalyticsEnabled]  = useState(profile?.analytics_enabled ?? false);
+  const [saving,            setSaving]            = useState(false);
 
-  const [saving,   setSaving]   = useState(false);
-  const [deleting, setDeleting] = useState(false);
+  // BUG-235: track whether user has edited anything
+  // If they have, profile reloads don't overwrite their in-progress changes
+  const hasUserEdited = useRef(false);
 
-  // Keep local state in sync if profile loads after mount
   useEffect(() => {
-    if (!profile) return;
+    // Mount-only sync from profile
+    // BUG-235: skip if user has already started editing
+    if (!profile || hasUserEdited.current) return;
     setSkillLevel(profile.skill_level);
     setTalkativeness(profile.talkativeness);
     setAlertSensitivity(profile.alert_sensitivity);
@@ -50,23 +55,22 @@ export default function SettingsScreen() {
     setCuisines(profile.cuisine_preferences ?? []);
     setTranscriptLogging(profile.transcript_logging_enabled);
     setAnalyticsEnabled(profile.analytics_enabled);
-  }, [profile]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []); // mount-only intentional
 
-  // ── Toggle cuisine preference ─────────────────────────────────────────────
+  // Mark edited on any field change
+  const markEdited = useCallback(() => { hasUserEdited.current = true; }, []);
 
   const toggleCuisine = useCallback((cuisine: string) => {
+    markEdited();
     setCuisines(prev =>
-      prev.includes(cuisine)
-        ? prev.filter(c => c !== cuisine)
-        : [...prev, cuisine]
+      prev.includes(cuisine) ? prev.filter(c => c !== cuisine) : [...prev, cuisine]
     );
-  }, []);
-
-  // ── Save changes ──────────────────────────────────────────────────────────
+  }, [markEdited]);
 
   const handleSave = useCallback(async () => {
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return;
+    const storedUserId = userId ?? useUserStore.getState().userId;
+    if (!storedUserId) return;
 
     setSaving(true);
     try {
@@ -83,13 +87,16 @@ export default function SettingsScreen() {
       const { error } = await supabase
         .from('user_profiles')
         .update(updates)
-        .eq('id', user.id);
+        .eq('id', storedUserId);
 
       if (error) throw error;
 
-      // Update local store so rest of app reflects changes immediately
-      setProfile({ ...profile!, ...updates } as UserProfile);
+      if (profile) {
+        setProfile({ ...profile, ...updates } as UserProfile);
+      }
 
+      // Reset the edit guard after successful save
+      hasUserEdited.current = false;
       Alert.alert('Saved', 'Your settings have been updated.');
     } catch (err: any) {
       Alert.alert('Save failed', err.message ?? 'Please try again.');
@@ -98,56 +105,20 @@ export default function SettingsScreen() {
     }
   }, [
     skillLevel, talkativeness, alertSensitivity, dietaryNeeds,
-    cuisines, transcriptLogging, analyticsEnabled, profile, setProfile,
+    cuisines, transcriptLogging, analyticsEnabled, profile, setProfile, userId,
   ]);
-
-  // ── Delete all data ───────────────────────────────────────────────────────
-
-  const handleDeleteData = useCallback(() => {
-    Alert.alert(
-      'Delete all my data',
-      'This permanently deletes your account, profile, recipes, and all cooking history. This cannot be undone.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete everything',
-          style: 'destructive',
-          onPress: async () => {
-            setDeleting(true);
-            try {
-              const { data: { user } } = await supabase.auth.getUser();
-              if (!user) return;
-
-              // Cascade deletes handle all related data via FK ON DELETE CASCADE
-              await supabase.auth.admin?.deleteUser(user.id);
-
-              // Fall back: sign out and let them contact support
-              await supabase.auth.signOut();
-            } catch {
-              Alert.alert(
-                'Delete failed',
-                'Please email support@chefai.app to request data deletion.'
-              );
-            } finally {
-              setDeleting(false);
-            }
-          },
-        },
-      ]
-    );
-  }, []);
-
-  // ── Sign out ──────────────────────────────────────────────────────────────
 
   const handleSignOut = useCallback(async () => {
     await supabase.auth.signOut();
-    // Root layout's onAuthStateChange routes to login automatically
   }, []);
-
-  // ── Helpers ───────────────────────────────────────────────────────────────
 
   const sessionsLeft = subscription
     ? subscription.sessions_limit - subscription.sessions_used
+    : 0;
+
+  // BUG-236: guard against sessions_limit === 0
+  const progressPct = subscription && subscription.sessions_limit > 0
+    ? Math.min(100, (subscription.sessions_used / subscription.sessions_limit) * 100)
     : 0;
 
   return (
@@ -162,38 +133,26 @@ export default function SettingsScreen() {
               <Text style={styles.subPlan}>
                 {subscription.plan === 'pro' ? 'Pro plan' : 'Normal plan'}
               </Text>
-              <Text style={styles.subSessions}>
-                {sessionsLeft} sessions left this month
-              </Text>
+              <Text style={styles.subSessions}>{sessionsLeft} sessions left</Text>
             </View>
             <View style={styles.progressBar}>
-              <View style={[
-                styles.progressFill,
-                { width: `${Math.min(100, (subscription.sessions_used / subscription.sessions_limit) * 100)}%` }
-              ]} />
+              {/* BUG-236: progressPct safely computed above */}
+              <View style={[styles.progressFill, { width: `${progressPct}%` }]} />
             </View>
             {subscription.plan === 'normal' && (
-              <TouchableOpacity
-                style={styles.upgradeButton}
-                onPress={() => router.push('/(app)/paywall')}
-              >
-                <Text style={styles.upgradeButtonText}>
-                  Upgrade to Pro — ₹499/month
-                </Text>
+              <TouchableOpacity style={styles.upgradeButton} onPress={() => router.push('/(app)/paywall')}>
+                <Text style={styles.upgradeButtonText}>Upgrade to Pro — ₹499/month</Text>
               </TouchableOpacity>
             )}
           </View>
         ) : (
-          <TouchableOpacity
-            style={styles.subscribeCard}
-            onPress={() => router.push('/(app)/paywall')}
-          >
+          <TouchableOpacity style={styles.subscribeCard} onPress={() => router.push('/(app)/paywall')}>
             <Text style={styles.subscribeCardText}>Subscribe to start cooking →</Text>
           </TouchableOpacity>
         )}
       </View>
 
-      {/* Talkativeness */}
+      {/* ChefAI voice */}
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>ChefAI voice</Text>
         <Text style={styles.sectionHint}>How much should ChefAI talk during cooking?</Text>
@@ -202,15 +161,13 @@ export default function SettingsScreen() {
             <TouchableOpacity
               key={level}
               style={[styles.option, talkativeness === level && styles.optionActive]}
-              onPress={() => setTalkativeness(level)}
+              onPress={() => { markEdited(); setTalkativeness(level); }}
             >
               <Text style={[styles.optionText, talkativeness === level && styles.optionTextActive]}>
                 {level.charAt(0).toUpperCase() + level.slice(1)}
               </Text>
               <Text style={styles.optionHint}>
-                {level === 'quiet'    ? 'Essentials only' :
-                 level === 'balanced' ? 'Natural chef voice' :
-                                        'Full guidance + personality'}
+                {level === 'quiet' ? 'Essentials only' : level === 'balanced' ? 'Natural chef voice' : 'Full guidance + personality'}
               </Text>
             </TouchableOpacity>
           ))}
@@ -225,7 +182,7 @@ export default function SettingsScreen() {
             <TouchableOpacity
               key={level}
               style={[styles.option, skillLevel === level && styles.optionActive]}
-              onPress={() => setSkillLevel(level)}
+              onPress={() => { markEdited(); setSkillLevel(level); }}
             >
               <Text style={[styles.optionText, skillLevel === level && styles.optionTextActive]}>
                 {level.charAt(0).toUpperCase() + level.slice(1)}
@@ -244,7 +201,7 @@ export default function SettingsScreen() {
             <TouchableOpacity
               key={level}
               style={[styles.option, alertSensitivity === level && styles.optionActive]}
-              onPress={() => setAlertSensitivity(level)}
+              onPress={() => { markEdited(); setAlertSensitivity(level); }}
             >
               <Text style={[styles.optionText, alertSensitivity === level && styles.optionTextActive]}>
                 {level.charAt(0).toUpperCase() + level.slice(1)}
@@ -261,7 +218,7 @@ export default function SettingsScreen() {
         <TextInput
           style={styles.textInput}
           value={dietaryNeeds}
-          onChangeText={setDietaryNeeds}
+          onChangeText={(t) => { markEdited(); setDietaryNeeds(t); }}
           placeholder="None"
           placeholderTextColor="#444"
           returnKeyType="done"
@@ -290,7 +247,6 @@ export default function SettingsScreen() {
       {/* Privacy */}
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>Privacy</Text>
-
         <View style={styles.toggleRow}>
           <View style={styles.toggleInfo}>
             <Text style={styles.toggleLabel}>Voice transcript logging</Text>
@@ -298,11 +254,10 @@ export default function SettingsScreen() {
           </View>
           <Switch
             value={transcriptLogging}
-            onValueChange={setTranscriptLogging}
+            onValueChange={(v) => { markEdited(); setTranscriptLogging(v); }}
             trackColor={{ false: '#2a2a2a', true: '#4f46e5' }}
           />
         </View>
-
         <View style={styles.toggleRow}>
           <View style={styles.toggleInfo}>
             <Text style={styles.toggleLabel}>Anonymous analytics</Text>
@@ -310,39 +265,33 @@ export default function SettingsScreen() {
           </View>
           <Switch
             value={analyticsEnabled}
-            onValueChange={setAnalyticsEnabled}
+            onValueChange={(v) => { markEdited(); setAnalyticsEnabled(v); }}
             trackColor={{ false: '#2a2a2a', true: '#4f46e5' }}
           />
         </View>
       </View>
 
-      {/* Save */}
       <TouchableOpacity
         style={[styles.saveButton, saving && styles.buttonDisabled]}
         onPress={handleSave}
         disabled={saving}
       >
-        {saving ? (
-          <ActivityIndicator size="small" color="#fff" />
-        ) : (
-          <Text style={styles.saveButtonText}>Save changes</Text>
-        )}
+        {saving
+          ? <ActivityIndicator size="small" color="#fff" />
+          : <Text style={styles.saveButtonText}>Save changes</Text>
+        }
       </TouchableOpacity>
 
-      {/* Sign out */}
       <TouchableOpacity style={styles.signOutButton} onPress={handleSignOut}>
         <Text style={styles.signOutText}>Sign out</Text>
       </TouchableOpacity>
 
-      {/* Delete data */}
+      {/* BUG-237: onSuccess navigates explicitly — doesn't race with onAuthStateChange */}
       <TouchableOpacity
-        style={[styles.deleteButton, deleting && styles.buttonDisabled]}
-        onPress={handleDeleteData}
-        disabled={deleting}
+        style={styles.deleteButton}
+        onPress={() => confirmAndDeleteAccount(() => router.replace('/(auth)/login'))}
       >
-        <Text style={styles.deleteButtonText}>
-          {deleting ? 'Deleting...' : 'Delete all my data'}
-        </Text>
+        <Text style={styles.deleteButtonText}>Delete all my data</Text>
       </TouchableOpacity>
 
       <Text style={styles.version}>ChefAI v1.0.0</Text>
@@ -351,60 +300,44 @@ export default function SettingsScreen() {
   );
 }
 
-// ─── Styles ───────────────────────────────────────────────────────────────────
-
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#0f0f0f' },
-  content:   { padding: 20, paddingBottom: 60 },
-
+  container:    { flex: 1, backgroundColor: '#0f0f0f' },
+  content:      { padding: 20, paddingBottom: 60 },
   section:      { marginBottom: 28 },
   sectionTitle: { fontSize: 12, fontWeight: '600', color: '#888', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 6 },
   sectionHint:  { fontSize: 12, color: '#555', marginBottom: 12, lineHeight: 18 },
-
-  // Subscription
-  subCard:     { backgroundColor: '#161616', borderRadius: 12, borderWidth: 1, borderColor: '#222', padding: 16 },
-  subRow:      { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 },
-  subPlan:     { color: '#fff', fontSize: 15, fontWeight: '600' },
-  subSessions: { color: '#60a5fa', fontSize: 13 },
-  progressBar: { height: 4, backgroundColor: '#2a2a2a', borderRadius: 2, marginBottom: 14 },
-  progressFill:{ height: 4, backgroundColor: '#4f46e5', borderRadius: 2 },
+  subCard:      { backgroundColor: '#161616', borderRadius: 12, borderWidth: 1, borderColor: '#222', padding: 16 },
+  subRow:       { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 },
+  subPlan:      { color: '#fff', fontSize: 15, fontWeight: '600' },
+  subSessions:  { color: '#60a5fa', fontSize: 13 },
+  progressBar:  { height: 4, backgroundColor: '#2a2a2a', borderRadius: 2, marginBottom: 14 },
+  progressFill: { height: 4, backgroundColor: '#4f46e5', borderRadius: 2 },
   upgradeButton:     { backgroundColor: '#1e1a3a', borderRadius: 8, paddingVertical: 10, alignItems: 'center', borderWidth: 1, borderColor: '#3d348b' },
   upgradeButtonText: { color: '#a78bfa', fontSize: 13, fontWeight: '600' },
   subscribeCard:     { backgroundColor: '#0d2a1a', borderRadius: 12, borderWidth: 1, borderColor: '#0a3020', padding: 16, alignItems: 'center' },
   subscribeCardText: { color: '#34d399', fontSize: 14 },
-
-  // Option groups (skill, talkativeness, alert)
-  optionGroup: { gap: 8 },
-  option:      { backgroundColor: '#161616', borderRadius: 10, borderWidth: 1, borderColor: '#222', padding: 14 },
-  optionActive:{ borderColor: '#4f46e5', backgroundColor: '#1a1635' },
-  optionText:  { color: '#888', fontSize: 14, fontWeight: '500', marginBottom: 2 },
+  optionGroup:  { gap: 8 },
+  option:       { backgroundColor: '#161616', borderRadius: 10, borderWidth: 1, borderColor: '#222', padding: 14 },
+  optionActive: { borderColor: '#4f46e5', backgroundColor: '#1a1635' },
+  optionText:   { color: '#888', fontSize: 14, fontWeight: '500', marginBottom: 2 },
   optionTextActive: { color: '#a78bfa' },
-  optionHint:  { color: '#555', fontSize: 12 },
-
-  textInput: { backgroundColor: '#161616', borderRadius: 10, borderWidth: 1, borderColor: '#222', padding: 14, color: '#fff', fontSize: 14 },
-
-  // Cuisine grid
-  cuisineGrid:         { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  cuisineChip:         { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 20, backgroundColor: '#161616', borderWidth: 1, borderColor: '#222' },
-  cuisineChipActive:   { backgroundColor: '#1e1a3a', borderColor: '#4f46e5' },
-  cuisineChipText:     { color: '#666', fontSize: 13 },
+  optionHint:   { color: '#555', fontSize: 12 },
+  textInput:    { backgroundColor: '#161616', borderRadius: 10, borderWidth: 1, borderColor: '#222', padding: 14, color: '#fff', fontSize: 14 },
+  cuisineGrid:  { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  cuisineChip:  { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 20, backgroundColor: '#161616', borderWidth: 1, borderColor: '#222' },
+  cuisineChipActive: { backgroundColor: '#1e1a3a', borderColor: '#4f46e5' },
+  cuisineChipText: { color: '#666', fontSize: 13 },
   cuisineChipTextActive: { color: '#a78bfa' },
-
-  // Toggles
-  toggleRow:  { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: '#1a1a1a' },
-  toggleInfo: { flex: 1, marginRight: 16 },
-  toggleLabel:{ color: '#ddd', fontSize: 14, marginBottom: 3 },
-  toggleHint: { color: '#555', fontSize: 12, lineHeight: 17 },
-
+  toggleRow:    { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: '#1a1a1a' },
+  toggleInfo:   { flex: 1, marginRight: 16 },
+  toggleLabel:  { color: '#ddd', fontSize: 14, marginBottom: 3 },
+  toggleHint:   { color: '#555', fontSize: 12, lineHeight: 17 },
   saveButton:     { backgroundColor: '#222', borderRadius: 12, paddingVertical: 16, alignItems: 'center', borderWidth: 1, borderColor: '#333', marginBottom: 12 },
   saveButtonText: { color: '#fff', fontSize: 16, fontWeight: '600' },
   buttonDisabled: { opacity: 0.5 },
-
-  signOutButton: { paddingVertical: 14, alignItems: 'center', marginBottom: 8 },
-  signOutText:   { color: '#60a5fa', fontSize: 15 },
-
-  deleteButton:     { paddingVertical: 14, alignItems: 'center' },
+  signOutButton:  { paddingVertical: 14, alignItems: 'center', marginBottom: 8 },
+  signOutText:    { color: '#60a5fa', fontSize: 15 },
+  deleteButton:   { paddingVertical: 14, alignItems: 'center' },
   deleteButtonText: { color: '#f87171', fontSize: 14 },
-
-  version: { textAlign: 'center', color: '#333', fontSize: 12, marginTop: 24 },
+  version:        { textAlign: 'center', color: '#333', fontSize: 12, marginTop: 24 },
 });

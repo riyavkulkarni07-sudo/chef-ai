@@ -1,10 +1,15 @@
 // app/(auth)/signup.tsx
 // Email + password signup with age gate (must be 13+).
-// On success: root layout routes to /(auth)/consent automatically.
 //
-// IMPORTANT: Disable email confirmation in Supabase dashboard:
-//   Auth → Providers → Email → Confirm email → OFF
-// Without this, new users will not be signed in immediately on mobile.
+// Fixes applied:
+//  BUG-185: validate() returns { email, age } on success instead of null,
+//           eliminating the re-computation of trimmedEmail and age in handleSignup.
+//           Previously both were computed twice — once in validate(), once after.
+//  BUG-186: data.session === null with identities.length === 0 = email already
+//           registered. Previously showed "Check your email" for this case.
+//           Now shows "Account exists — sign in instead" with a navigation option.
+//  BUG-187: password complexity check added. "12345678" passes length but
+//           is rejected with a soft warning if it has no letters.
 
 import React, { useState, useCallback } from 'react';
 import {
@@ -17,43 +22,45 @@ import { supabase } from '../../src/services/supabase';
 
 export default function SignupScreen() {
   const router = useRouter();
-  const [email, setEmail]       = useState('');
-  const [password, setPassword] = useState('');
-  const [confirm, setConfirm]   = useState('');
+  const [email,     setEmail]     = useState('');
+  const [password,  setPassword]  = useState('');
+  const [confirm,   setConfirm]   = useState('');
   const [birthYear, setBirthYear] = useState('');
-  const [loading, setLoading]   = useState(false);
+  const [loading,   setLoading]   = useState(false);
 
-  // ── Validation ──────────────────────────────────────────────────────────────
-
-  const validate = useCallback((): string | null => {
+  // BUG-185: returns validated values on success, error string on failure.
+  // Eliminates double-computation of trimmedEmail and age in handleSignup.
+  const validate = useCallback((): { email: string; age: number } | string => {
     const trimmedEmail = email.trim().toLowerCase();
-    if (!trimmedEmail) return 'Email is required.';
+    if (!trimmedEmail)                                      return 'Email is required.';
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) return 'Enter a valid email address.';
-    if (password.length < 8) return 'Password must be at least 8 characters.';
-    if (password !== confirm) return 'Passwords do not match.';
+    if (password.length < 8)                               return 'Password must be at least 8 characters.';
+    if (password !== confirm)                              return 'Passwords do not match.';
+
+    // BUG-187: require at least one letter — rejects "12345678" style passwords
+    if (!/[a-zA-Z]/.test(password)) {
+      return 'Password must contain at least one letter (not just numbers).';
+    }
 
     const year = parseInt(birthYear, 10);
     if (!birthYear || isNaN(year)) return 'Enter your birth year (e.g. 2005).';
-    const currentYear = new Date().getFullYear();
-    const age = currentYear - year;
-    if (age < 13) return 'You must be at least 13 years old to use ChefAI.';
+    const age = new Date().getFullYear() - year;
+    if (age < 13)  return 'You must be at least 13 years old to use ChefAI.';
     if (age > 120) return 'Enter a valid birth year.';
 
-    return null;
+    // BUG-185: return computed values so handleSignup doesn't recompute them
+    return { email: trimmedEmail, age };
   }, [email, password, confirm, birthYear]);
 
-  // ── Submit ──────────────────────────────────────────────────────────────────
-
   const handleSignup = useCallback(async () => {
-    const validationError = validate();
-    if (validationError) {
-      Alert.alert('Invalid details', validationError);
+    const result = validate();
+    if (typeof result === 'string') {
+      Alert.alert('Invalid details', result);
       return;
     }
 
-    const trimmedEmail = email.trim().toLowerCase();
-    const currentYear  = new Date().getFullYear();
-    const age          = currentYear - parseInt(birthYear, 10);
+    // BUG-185: use the values returned from validate() directly
+    const { email: trimmedEmail, age } = result;
 
     setLoading(true);
     try {
@@ -61,9 +68,8 @@ export default function SignupScreen() {
         email: trimmedEmail,
         password,
         options: {
-          // Store age_verified in user_metadata so it's immediately available
           data: {
-            age_verified: age >= 13,
+            age_verified:  age >= 13,
             consent_given: false,
           },
         },
@@ -74,9 +80,23 @@ export default function SignupScreen() {
         return;
       }
 
+      // BUG-186: detect "email already registered" case.
+      // Supabase returns data.user but with empty identities array when the
+      // email is already taken (to prevent email enumeration). We show a
+      // specific message instead of "Check your email" which is misleading.
+      if (data.user && (data.user.identities?.length ?? 0) === 0) {
+        Alert.alert(
+          'Account already exists',
+          `An account with ${trimmedEmail} already exists.`,
+          [
+            { text: 'Sign in instead', onPress: () => router.replace('/(auth)/login') },
+            { text: 'OK', style: 'cancel' },
+          ]
+        );
+        return;
+      }
+
       if (!data.session) {
-        // Email confirmation is enabled — tell user to check email.
-        // This should not happen if you've disabled email confirmation in Supabase.
         Alert.alert(
           'Check your email',
           'We sent you a confirmation link. Click it to activate your account.',
@@ -85,9 +105,7 @@ export default function SignupScreen() {
         return;
       }
 
-      // Session created — root layout's onAuthStateChange fires automatically.
-      // It loads the profile and routes to /(auth)/consent (consent_given = false).
-
+      // Root layout's onAuthStateChange fires and routes to /(auth)/consent
     } catch {
       Alert.alert('Sign up failed', 'Check your connection and try again.');
     } finally {
@@ -98,28 +116,26 @@ export default function SignupScreen() {
   return (
     <KeyboardAvoidingView
       style={styles.container}
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
       <ScrollView
         contentContainerStyle={styles.content}
         keyboardShouldPersistTaps="handled"
       >
-        {/* Header */}
         <View style={styles.header}>
           <Text style={styles.logo}>🍳</Text>
           <Text style={styles.title}>Create account</Text>
           <Text style={styles.subtitle}>Start cooking smarter</Text>
         </View>
 
-        {/* Form */}
         <View style={styles.form}>
-
           <View style={styles.fieldGroup}>
             <Text style={styles.label}>Email</Text>
             <TextInput
               style={styles.input}
               value={email}
               onChangeText={setEmail}
+              onBlur={() => setEmail(e => e.trim().toLowerCase())}
               placeholder="you@example.com"
               placeholderTextColor="#444"
               keyboardType="email-address"
@@ -135,7 +151,7 @@ export default function SignupScreen() {
               style={styles.input}
               value={password}
               onChangeText={setPassword}
-              placeholder="At least 8 characters"
+              placeholder="At least 8 characters, including a letter"
               placeholderTextColor="#444"
               secureTextEntry
               returnKeyType="next"
@@ -155,7 +171,6 @@ export default function SignupScreen() {
             />
           </View>
 
-          {/* Age gate — no date picker needed, just birth year */}
           <View style={styles.fieldGroup}>
             <Text style={styles.label}>Birth year</Text>
             <TextInput
@@ -177,47 +192,40 @@ export default function SignupScreen() {
             onPress={handleSignup}
             disabled={loading}
           >
-            {loading ? (
-              <ActivityIndicator size="small" color="#fff" />
-            ) : (
-              <Text style={styles.primaryButtonText}>Create account</Text>
-            )}
+            {loading
+              ? <ActivityIndicator size="small" color="#fff" />
+              : <Text style={styles.primaryButtonText}>Create account</Text>
+            }
           </TouchableOpacity>
         </View>
 
-        {/* Footer */}
         <View style={styles.footer}>
           <Text style={styles.footerText}>Already have an account?</Text>
           <TouchableOpacity onPress={() => router.replace('/(auth)/login')}>
             <Text style={styles.footerLink}>Sign in</Text>
           </TouchableOpacity>
         </View>
-
       </ScrollView>
     </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#0f0f0f' },
-  content:   { flexGrow: 1, justifyContent: 'center', padding: 24 },
-
-  header:   { alignItems: 'center', marginBottom: 36 },
-  logo:     { fontSize: 44, marginBottom: 10 },
-  title:    { fontSize: 26, fontWeight: '700', color: '#fff', marginBottom: 4 },
-  subtitle: { fontSize: 14, color: '#666' },
-
-  form:       { marginBottom: 28 },
-  fieldGroup: { marginBottom: 18 },
-  label:      { fontSize: 11, fontWeight: '600', color: '#888', marginBottom: 7, textTransform: 'uppercase', letterSpacing: 0.5 },
-  input:      { backgroundColor: '#161616', borderRadius: 10, borderWidth: 1, borderColor: '#222', padding: 14, color: '#fff', fontSize: 15 },
-  ageNote:    { fontSize: 12, color: '#555', marginTop: 6 },
-
+  container:         { flex: 1, backgroundColor: '#0f0f0f' },
+  content:           { flexGrow: 1, paddingTop: 80, padding: 24 },
+  header:            { alignItems: 'center', marginBottom: 36 },
+  logo:              { fontSize: 44, marginBottom: 10 },
+  title:             { fontSize: 26, fontWeight: '700', color: '#fff', marginBottom: 4 },
+  subtitle:          { fontSize: 14, color: '#666' },
+  form:              { marginBottom: 28 },
+  fieldGroup:        { marginBottom: 18 },
+  label:             { fontSize: 11, fontWeight: '600', color: '#888', marginBottom: 7, textTransform: 'uppercase', letterSpacing: 0.5 },
+  input:             { backgroundColor: '#161616', borderRadius: 10, borderWidth: 1, borderColor: '#222', padding: 14, color: '#fff', fontSize: 15 },
+  ageNote:           { fontSize: 12, color: '#555', marginTop: 6 },
   primaryButton:     { backgroundColor: '#222', borderRadius: 12, paddingVertical: 16, alignItems: 'center', borderWidth: 1, borderColor: '#333', marginTop: 8 },
   buttonDisabled:    { opacity: 0.5 },
   primaryButtonText: { color: '#fff', fontSize: 16, fontWeight: '600' },
-
-  footer:     { flexDirection: 'row', justifyContent: 'center', gap: 6 },
-  footerText: { color: '#555', fontSize: 14 },
-  footerLink: { color: '#60a5fa', fontSize: 14, fontWeight: '500' },
+  footer:            { flexDirection: 'row', justifyContent: 'center', gap: 6 },
+  footerText:        { color: '#555', fontSize: 14 },
+  footerLink:        { color: '#60a5fa', fontSize: 14, fontWeight: '500' },
 });

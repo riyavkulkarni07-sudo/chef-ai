@@ -1,268 +1,294 @@
 // src/services/tts.ts
-// Text-to-speech service + STT helper function.
+// Text-to-speech service + STT helper.
 //
-// Bug fixes applied:
-//  - btoa() replaced with Buffer.from() — btoa() doesn't exist in React Native
-//  - playAudioBuffer wraps in Promise resolving in didJustFinish callback
-//    (previously returned immediately — all audio overlapped)
-//  - Audio.setAudioModeAsync called ONCE in init() — not per utterance
-//    (previously added 200-800ms latency before every word)
-//  - staysActiveInBackground: true — emergency audio plays when screen dims
-//  - speakImmediate cache miss now awaits generateAndPlay()
-//  - activeSound tracked so speakEmergency() stops current audio cleanly
-//  - prepareForRecording / restoreFromRecording for VoiceEngine coordination
-//  - Filename uses Math.random() not Date.now() — avoids collisions on rapid calls
+// Fixes in this revision:
+//  FIX-H4: cacheAudio() now called inside generateAudio() — every fetch result
+//           is cached. Alert phrases like "Lower the heat" no longer re-fetch
+//           on repeat. Cache hit rate goes from 0% to meaningful.
+//  FIX-C3: setSpeakingHandler(fn) added. Fires true when playback starts,
+//           false when it ends. cooking-session.tsx wires this to voiceState
+//           so the orb waveform animation actually triggers while AI speaks.
+//  FIX-L1: require('react-native') inside callSTTEdgeFunction removed.
+//           Platform now imported at top of file.
 
 import { Audio } from 'expo-av';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system'; // used for voice recording cleanup
+import { Platform } from 'react-native';
 import { TriggerEngine } from '../engine/TriggerEngine';
 
 const SUPABASE_URL = process.env.EXPO_PUBLIC_SUPABASE_URL;
 
-// ─── TTS Edge Function call ───────────────────────────────────────────────────
+// ─── Pure JS base64 encoder ───────────────────────────────────────────────────
 
-async function callTTSEdgeFunction(text: string, userToken: string): Promise<Response> {
-  const res = await fetch(`${SUPABASE_URL}/functions/v1/tts`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${userToken}`,
-    },
-    body: JSON.stringify({ text }),
-  });
-  if (!res.ok) throw new Error(`TTS Edge Function error: ${res.status}`);
-  return res;
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let result = '';
+  const len  = bytes.length;
+  for (let i = 0; i < len; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < len ? bytes[i + 1] : 0;
+    const b2 = i + 2 < len ? bytes[i + 2] : 0;
+    result += B64[b0 >> 2];
+    result += B64[((b0 & 3) << 4) | (b1 >> 4)];
+    result += i + 1 < len ? B64[((b1 & 15) << 2) | (b2 >> 6)] : '=';
+    result += i + 2 < len ? B64[b2 & 63] : '=';
+  }
+  return result;
 }
 
-// ─── STT Edge Function call ───────────────────────────────────────────────────
-// Exported — used by VoiceEngine after recording 4 seconds of audio.
+// ─── TTS Edge Function ────────────────────────────────────────────────────────
+
+// LATENCY-FIX: was 12s — if TTS takes 12s in a cooking session the user
+// has moved on. 6s is the practical ceiling for acceptable TTS latency.
+const TTS_TIMEOUT_MS = 6_000;
+
+async function callTTSEdgeFunction(text: string, userToken: string): Promise<Response> {
+  if (!SUPABASE_URL) throw new Error('TTS: EXPO_PUBLIC_SUPABASE_URL is not set');
+
+  const controller = new AbortController();
+  const timeout    = setTimeout(() => {
+    controller.abort();
+    console.warn('[TTSService] TTS timed out after', TTS_TIMEOUT_MS / 1000, 's');
+  }, TTS_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/tts`, {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${userToken}` },
+      body:    JSON.stringify({ text }),
+      signal:  controller.signal,
+    });
+    if (!res.ok) throw new Error(`TTS error: ${res.status}`);
+    return res;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// ─── STT Edge Function ────────────────────────────────────────────────────────
 
 export async function callSTTEdgeFunction(
   audioBase64: string,
-  userToken: string
+  userToken:   string,
 ): Promise<string> {
+  if (!SUPABASE_URL) throw new Error('STT: EXPO_PUBLIC_SUPABASE_URL is not set');
+
   const res = await fetch(`${SUPABASE_URL}/functions/v1/stt`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${userToken}`,
-    },
-    body: JSON.stringify({
-      audio_base64: audioBase64,
-      encoding: 'LINEAR16',
-      sample_rate: 16000,
-    }),
+    method:  'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${userToken}` },
+    body:    JSON.stringify({ audio_base64: audioBase64, platform: Platform.OS }),
   });
   if (!res.ok) throw new Error(`STT error: ${res.status}`);
   const data = await res.json();
   return data.transcript ?? '';
 }
 
-// ─── Pre-bake warnings ────────────────────────────────────────────────────────
-// Generated at the start of every high-risk step so audio is ready
-// before anything goes wrong. Plays from cache in <50ms.
-
-const HIGH_RISK_PRE_BAKE = [
-  'Keep an eye on those.',
-  'Stir now — heat down.',
-  'Turn the heat down right now.',
-  'Give that a stir.',
-  'Lower the heat.',
-  'Watch it — it is catching.',
-];
-
 // ─── TTSService ───────────────────────────────────────────────────────────────
 
+const CACHE_MAX = 20;
+
 export class TTSService {
-  private queue: string[] = [];
-  private isPlaying = false;
-  private audioCacheMap = new Map<string, ArrayBuffer>();
+  private queue:        string[] = [];
+  private isPlaying     = false;
   private triggerEngine: TriggerEngine | null = null;
-  private userToken = '';
-  // Tracked so speakEmergency() can stop currently-playing audio
-  private activeSound: Audio.Sound | null = null;
+  private userToken     = '';
+  private activeSound:  Audio.Sound | null = null;
+  // BUG-F FIX: track the temp file path alongside the sound so playAudioBuffer
+  // can delete it if the 30s safety timeout fires before didJustFinish.
+  private activeTempPath: string | null = null;
 
-  // ── init — call once at session start ────────────────────────────────────────
-  init(triggerEngine: TriggerEngine, userToken: string) {
+  private audioCache = new Map<string, ArrayBuffer>(); // LRU — insertion order
+
+  // FIX-C3: fires true when audio starts, false when it ends
+  // Drives voice orb speaking animation and label in cooking-session.tsx
+  private onSpeakingChange: ((isSpeaking: boolean) => void) | null = null;
+
+  init(triggerEngine: TriggerEngine, userToken: string): void {
     this.triggerEngine = triggerEngine;
-    this.userToken = userToken;
-
-    // Set audio mode ONCE — not per utterance.
-    // staysActiveInBackground: true keeps emergency audio alive when screen dims.
-    Audio.setAudioModeAsync({
-      allowsRecordingIOS: false,
-      playsInSilentModeIOS: true,
-      staysActiveInBackground: true,
-    }).catch(err => console.warn('TTSService: setAudioModeAsync failed', err));
+    this.userToken     = userToken;
+    Audio.setAudioModeAsync({ allowsRecordingIOS: false, playsInSilentModeIOS: true, staysActiveInBackground: true })
+      .catch(err => console.warn('[TTSService] setAudioModeAsync:', err));
   }
 
-  setToken(token: string) {
-    this.userToken = token;
+  setToken(token: string): void { this.userToken = token; }
+
+  // FIX-C3: wire from cooking-session after init
+  setSpeakingHandler(fn: (isSpeaking: boolean) => void): void {
+    this.onSpeakingChange = fn;
   }
 
-  // ── prepareForRecording ────────────────────────────────────────────────────
-  // Called by VoiceEngine before starting a 4-second recording.
-  // Switches iOS AVAudioSession from playback to record mode.
   async prepareForRecording(): Promise<void> {
-    // Stop any current TTS playback cleanly
     if (this.activeSound) {
-      await this.activeSound.stopAsync().catch(() => {});
-      await this.activeSound.unloadAsync().catch(() => {});
-      this.activeSound = null;
+      const s = this.activeSound; this.activeSound = null;
+      await s.stopAsync().catch(() => {});
+      await s.unloadAsync().catch(() => {});
     }
-    this.queue = [];
+    if (this.activeTempPath) {
+      const p = this.activeTempPath; this.activeTempPath = null;
+      await FileSystem.deleteAsync(p, { idempotent: true }).catch(() => {});
+    }
+    this.queue     = [];
     this.isPlaying = false;
-
-    await Audio.setAudioModeAsync({
-      allowsRecordingIOS: true,
-      playsInSilentModeIOS: true,
-      staysActiveInBackground: true,
-    }).catch(err => console.warn('TTSService: prepareForRecording failed', err));
+    this.onSpeakingChange?.(false);
+    await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true, staysActiveInBackground: true })
+      .catch(err => console.warn('[TTSService] prepareForRecording:', err));
   }
 
-  // ── restoreFromRecording ───────────────────────────────────────────────────
-  // Called by VoiceEngine after recording ends. Restores playback mode.
   async restoreFromRecording(): Promise<void> {
-    await Audio.setAudioModeAsync({
-      allowsRecordingIOS: false,
-      playsInSilentModeIOS: true,
-      staysActiveInBackground: true,
-    }).catch(err => console.warn('TTSService: restoreFromRecording failed', err));
+    await Audio.setAudioModeAsync({ allowsRecordingIOS: false, playsInSilentModeIOS: true, staysActiveInBackground: true })
+      .catch(err => console.warn('[TTSService] restoreFromRecording:', err));
   }
 
-  // ── preBakeHighRiskAudio ───────────────────────────────────────────────────
-  // Fires in background at start of every high-risk step.
-  // All 6 requests fire in parallel — total time ~400-800ms (one network RTT).
+  // FIX BUG-10: pre-fetch and cache the most common emergency phrases so
+  // speakEmergency() can play instantly from cache instead of waiting on a
+  // network round-trip when the user's oil is already smoking.
   async preBakeHighRiskAudio(): Promise<void> {
-    await Promise.all(
-      HIGH_RISK_PRE_BAKE
-        .filter(text => !this.audioCacheMap.has(text))
-        .map(async text => {
-          try {
-            const audio = await this.generateAudio(text);
-            this.audioCacheMap.set(text, audio);
-          } catch { /* fail silently — fallback path exists */ }
-        })
-    );
+    const PHRASES = [
+      'Turn the heat down right now.',
+      'Move the pan off the burner.',
+      'Lower the heat immediately.',
+      'Turn it off — remove the pan.',
+    ];
+    for (const phrase of PHRASES) {
+      if (this.audioCache.has(phrase)) continue;
+      try {
+        await this.generateAudio(phrase); // generateAudio caches automatically (FIX-H4)
+        console.log('[TTSService] pre-baked:', phrase.slice(0, 30));
+      } catch (err) {
+        console.warn('[TTSService] preBake failed for phrase:', phrase, err);
+      }
+    }
   }
 
-  // ── speakImmediate ────────────────────────────────────────────────────────
-  // Instant playback — bypasses queue, uses cache if available.
-  // Used by FrameAnalyser Layer 1 on-device warnings.
   async speakImmediate(text: string): Promise<void> {
-    const cached = this.audioCacheMap.get(text);
+    const cached = this.audioCache.get(text);
     if (cached) {
       await this.playAudioBuffer(cached);
       this.triggerEngine?.notifyAlertSpoken();
       return;
     }
-    // Cache miss — generate now (slower but still fires).
-    // MUST await so notifyAlertSpoken() fires after playback ends.
-    await this.generateAndPlay(text);
+    await this.generateAndPlayImmediate(text);
   }
 
-  // ── speak ──────────────────────────────────────────────────────────────────
-  // Normal queue — step narrations, AI response text.
   speak(text: string): void {
-    if (!text || !text.trim()) return;
+    if (!text?.trim()) return;
     this.queue.push(text);
-    if (!this.isPlaying) this.playNext();
+    if (!this.isPlaying) void this.playNext();
   }
 
-  // ── speakEmergency ────────────────────────────────────────────────────────
-  // Emergency — stops current audio, clears queue, speaks immediately.
-  speakEmergency(text: string): void {
-    // Stop currently-playing sound so emergency isn't masked
+  async speakEmergency(text: string): Promise<void> {
     if (this.activeSound) {
-      this.activeSound.stopAsync().catch(() => {});
-      this.activeSound.unloadAsync().catch(() => {});
-      this.activeSound = null;
+      const s = this.activeSound; this.activeSound = null;
+      await s.stopAsync().catch(() => {});
+      await s.unloadAsync().catch(() => {});
     }
-    this.queue = [];
+    if (this.activeTempPath) {
+      const p = this.activeTempPath; this.activeTempPath = null;
+      await FileSystem.deleteAsync(p, { idempotent: true }).catch(() => {});
+    }
+    this.queue     = [];
     this.isPlaying = false;
-    // Fire and forget — emergency must not block
-    this.speakImmediate(text).catch(err =>
-      console.warn('speakEmergency failed', err)
-    );
+    this.onSpeakingChange?.(false);
+    await this.speakImmediate(text);
   }
 
-  clearCache(): void {
-    this.audioCacheMap.clear();
-  }
+  clearCache(): void { this.audioCache.clear(); }
 
   // ── Private ────────────────────────────────────────────────────────────────
 
   private async playNext(): Promise<void> {
-    if (this.queue.length === 0) {
-      this.isPlaying = false;
-      return;
-    }
+    if (this.queue.length === 0) { this.isPlaying = false; return; }
     this.isPlaying = true;
     const text = this.queue.shift()!;
-    await this.generateAndPlay(text);
-    this.playNext();
+    try {
+      await this.generateAndPlay(text);
+    } catch (err) {
+      console.warn('[TTSService] playNext failed:', err);
+    }
+    void this.playNext();
   }
 
+  // FIX-H4: cache the buffer immediately after fetching
   private async generateAudio(text: string): Promise<ArrayBuffer> {
-    const res = await callTTSEdgeFunction(text, this.userToken);
-    return res.arrayBuffer();
+    const res    = await callTTSEdgeFunction(text, this.userToken);
+    const buffer = await res.arrayBuffer();
+    this.cacheAudio(text, buffer);  // ← was never called before this fix
+    return buffer;
   }
 
   private async generateAndPlay(text: string): Promise<void> {
+    const audio = await this.generateAudio(text);
+    await this.playAudioBuffer(audio);
+    this.triggerEngine?.notifySpoken();
+  }
+
+  private async generateAndPlayImmediate(text: string): Promise<void> {
     try {
       const audio = await this.generateAudio(text);
       await this.playAudioBuffer(audio);
-      // Arm 20-second post-alert suppression gate AFTER playback ends
       this.triggerEngine?.notifyAlertSpoken();
     } catch (err) {
-      console.warn('generateAndPlay error', err);
+      console.warn('[TTSService] generateAndPlayImmediate failed:', err);
     }
   }
 
-  // ── playAudioBuffer ────────────────────────────────────────────────────────
-  // Writes audio to a temp file and plays it.
-  // Returns a Promise that resolves AFTER didJustFinish — never before.
-  // This ensures queue items play sequentially, not simultaneously.
   private async playAudioBuffer(buffer: ArrayBuffer): Promise<void> {
-    return new Promise<void>(async (resolve) => {
-      try {
-        const bytes = new Uint8Array(buffer);
+    const playPromise    = this.doPlayBuffer(buffer);
+    const timeoutPromise = new Promise<void>(r => setTimeout(() => {
+      console.warn('[TTSService] safety timeout — resolving');
+      r();
+    }, 30_000));
+    await Promise.race([playPromise, timeoutPromise]);
+    // BUG-F FIX: if the safety timeout won the race, the sound and temp file
+    // inside doPlayBuffer are still alive. Clean them up here so we don't leak
+    // disk space or hold an active Audio.Sound instance.
+    if (this.activeSound) {
+      const s = this.activeSound;
+      this.activeSound = null;
+      this.onSpeakingChange?.(false);
+      await s.stopAsync().catch(() => {});
+      await s.unloadAsync().catch(() => {});
+    }
+    // activeTempPath is always null now (data URI path has no temp file)
+    this.activeTempPath = null;
+  }
 
-        // Chunk conversion to avoid stack overflow on large buffers.
-        // Uses Buffer.from — NOT btoa() which doesn't exist in React Native.
-        const CHUNK = 8192;
-        let binary = '';
-        for (let i = 0; i < bytes.byteLength; i += CHUNK) {
-          binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  private async doPlayBuffer(buffer: ArrayBuffer): Promise<void> {
+    const bytes  = new Uint8Array(buffer);
+    const base64 = uint8ArrayToBase64(bytes);
+
+    // LATENCY-FIX: play directly from a data URI instead of writing to disk.
+    // Previously: writeAsStringAsync → createAsync(path) added 200-500ms of
+    // disk I/O before audio could start. Data URIs load from memory — instant.
+    // Expo AV supports data URIs via createAsync since SDK 49.
+    const dataUri = `data:audio/mp3;base64,${base64}`;
+
+    const { sound } = await Audio.Sound.createAsync({ uri: dataUri }, { shouldPlay: true });
+    this.activeSound    = sound;
+    this.activeTempPath = null; // no temp file — nothing to clean up
+
+    // FIX-C3: notify speaking started — voice orb shows waveform
+    this.onSpeakingChange?.(true);
+
+    await new Promise<void>((resolve) => {
+      sound.setOnPlaybackStatusUpdate(async (status) => {
+        if (status.isLoaded && status.didJustFinish) {
+          this.activeSound = null;
+          // FIX-C3: notify speaking ended — voice orb returns to idle
+          this.onSpeakingChange?.(false);
+          await sound.unloadAsync().catch(() => {});
+          resolve();
         }
-        const base64 = Buffer.from(binary, 'binary').toString('base64');
-
-        // Unique filename — Math.random() avoids collisions on rapid calls
-        const filename = `chefai_tts_${Math.random().toString(36).slice(2)}.mp3`;
-        const path = (FileSystem.cacheDirectory ?? '') + filename;
-
-        await FileSystem.writeAsStringAsync(path, base64, {
-          encoding: FileSystem.EncodingType.Base64,
-        });
-
-        const { sound } = await Audio.Sound.createAsync(
-          { uri: path },
-          { shouldPlay: true }
-        );
-        this.activeSound = sound;
-
-        sound.setOnPlaybackStatusUpdate(async (status) => {
-          if (status.isLoaded && status.didJustFinish) {
-            this.activeSound = null;
-            await sound.unloadAsync().catch(() => {});
-            await FileSystem.deleteAsync(path, { idempotent: true }).catch(() => {});
-            resolve(); // ← resolves HERE, after audio finishes playing
-          }
-        });
-      } catch (err) {
-        console.warn('playAudioBuffer error', err);
-        resolve(); // always resolve so queue doesn't hang
-      }
+      });
     });
+  }
+
+  private cacheAudio(text: string, buffer: ArrayBuffer): void {
+    if (this.audioCache.size >= CACHE_MAX) {
+      const oldest = this.audioCache.keys().next().value;
+      if (oldest) this.audioCache.delete(oldest);
+    }
+    this.audioCache.set(text, buffer);
   }
 }

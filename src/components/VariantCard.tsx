@@ -1,73 +1,83 @@
 // src/components/VariantCard.tsx
+// Tappable variant card for dish-variants.tsx.
+//
+// Fixes applied:
+//  BUG-140: difficulty typed as union not string — DIFFICULTY_COLOUR is now
+//           fully type-safe. Any unlisted difficulty value is caught at compile time.
+//  BUG-141: tagline?.trim() check before rendering — whitespace-only taglines
+//           no longer produce dead whitespace with marginBottom: 10.
+
 import React from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import type { DishVariant } from '../types';
 
 interface Props {
-  variant: DishVariant;
-  onPress: () => void;
-  badge?: string;   // e.g. "Cook again" or "Ready for this?"
-  dimmed?: boolean; // for hard variants when user is beginner
+  variant:  DishVariant;
+  selected: boolean;
+  onPress:  () => void;
 }
 
-const DOTS = { easy: 1, medium: 2, hard: 3 };
-const COLORS = { easy: '#34d399', medium: '#fbbf24', hard: '#f87171' };
+// BUG-140: keyed to the union type from DishVariant — any new difficulty value
+// added to the type will produce a TypeScript error here until it's handled.
+const DIFFICULTY_COLOUR: Record<DishVariant['difficulty'], string> = {
+  easy:   '#34d399',
+  medium: '#fbbf24',
+  hard:   '#f87171',
+};
 
-export default function VariantCard({ variant, onPress, badge, dimmed }: Props) {
-  const dots = DOTS[variant.difficulty];
-  const color = COLORS[variant.difficulty];
-
+export default function VariantCard({ variant, selected, onPress }: Props) {
   return (
     <TouchableOpacity
-      style={[styles.card, dimmed && styles.cardDimmed]}
+      style={[styles.card, selected && styles.cardSelected]}
       onPress={onPress}
-      activeOpacity={0.75}
+      activeOpacity={0.82}
     >
-      {badge ? (
-        <View style={styles.badge}>
-          <Text style={styles.badgeText}>{badge}</Text>
-        </View>
-      ) : null}
-
-      <View style={styles.row}>
-        <View style={styles.info}>
-          <Text style={[styles.label, dimmed && styles.labelDimmed]}>{variant.label}</Text>
+      <View style={styles.top}>
+        <View style={styles.left}>
+          <Text style={[styles.label, selected && styles.labelSelected]} numberOfLines={1}>
+            {variant.label}
+          </Text>
           <Text style={styles.region}>{variant.region}</Text>
         </View>
-        <View style={styles.meta}>
-          <View style={styles.dots}>
-            {[1,2,3].map(i => (
-              <View
-                key={i}
-                style={[styles.dot, { backgroundColor: i <= dots ? color : '#2a2a2a' }]}
-              />
-            ))}
+        {selected && (
+          <View style={styles.checkBadge}>
+            <Text style={styles.checkIcon}>✓</Text>
           </View>
-          <Text style={styles.time}>{variant.time}m</Text>
+        )}
+      </View>
+      {/* BUG-141: trim before rendering — whitespace-only taglines produce dead space */}
+      {variant.tagline?.trim() ? (
+        <Text style={styles.tagline} numberOfLines={2}>{variant.tagline.trim()}</Text>
+      ) : null}
+      <View style={styles.meta}>
+        <View style={styles.metaItem}>
+          <Text style={styles.metaIcon}>⏱</Text>
+          <Text style={styles.metaText}>{variant.time} min</Text>
+        </View>
+        <View style={styles.metaItem}>
+          {/* BUG-140: DIFFICULTY_COLOUR is fully typed — no ?? '#888' needed */}
+          <View style={[styles.difficultyDot, { backgroundColor: DIFFICULTY_COLOUR[variant.difficulty] }]} />
+          <Text style={styles.metaText}>{variant.difficulty}</Text>
         </View>
       </View>
-
-      <Text style={[styles.tagline, dimmed && styles.taglineDimmed]} numberOfLines={1}>
-        {variant.tagline}
-      </Text>
     </TouchableOpacity>
   );
 }
 
 const styles = StyleSheet.create({
-  card:         { backgroundColor: '#161616', borderRadius: 12, borderWidth: 1, borderColor: '#222', padding: 16, marginBottom: 10 },
-  cardDimmed:   { opacity: 0.5 },
-  badge:        { backgroundColor: '#1e1e1e', borderRadius: 6, paddingHorizontal: 8, paddingVertical: 3, alignSelf: 'flex-start', marginBottom: 10 },
-  badgeText:    { fontSize: 11, color: '#a78bfa', fontWeight: '600' },
-  row:          { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 6 },
-  info:         { flex: 1 },
-  label:        { fontSize: 15, fontWeight: '600', color: '#fff', marginBottom: 2 },
-  labelDimmed:  { color: '#aaa' },
+  card:         { backgroundColor: '#141414', borderRadius: 12, borderWidth: 1, borderColor: '#222', padding: 16, marginBottom: 10 },
+  cardSelected: { borderColor: '#f97316', backgroundColor: '#1a0f00' },
+  top:          { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 6 },
+  left:         { flex: 1 },
+  label:        { fontSize: 16, fontWeight: '700', color: '#ddd', marginBottom: 2 },
+  labelSelected:{ color: '#fff' },
   region:       { fontSize: 12, color: '#666' },
-  meta:         { alignItems: 'flex-end', gap: 4 },
-  dots:         { flexDirection: 'row', gap: 3 },
-  dot:          { width: 6, height: 6, borderRadius: 3 },
-  time:         { fontSize: 11, color: '#666' },
-  tagline:      { fontSize: 12, color: '#666', lineHeight: 18 },
-  taglineDimmed:{ color: '#444' },
+  checkBadge:   { width: 24, height: 24, borderRadius: 12, backgroundColor: '#f97316', alignItems: 'center', justifyContent: 'center', marginLeft: 8 },
+  checkIcon:    { color: '#fff', fontSize: 13, fontWeight: '700' },
+  tagline:      { fontSize: 13, color: '#888', lineHeight: 19, marginBottom: 10 },
+  meta:         { flexDirection: 'row', gap: 16 },
+  metaItem:     { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  metaIcon:     { fontSize: 12 },
+  metaText:     { color: '#888', fontSize: 12 },
+  difficultyDot:{ width: 7, height: 7, borderRadius: 3.5 },
 });

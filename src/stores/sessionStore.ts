@@ -1,203 +1,269 @@
 // src/stores/sessionStore.ts
-// Session state — cooking session lifecycle, standby mode, subscription status,
-// selected dish/variant, custom recipe context, and recipe steps.
-// Everything that dies when the session ends lives here.
+// Session state — cooking session lifecycle, standby, subscription, recipe steps.
+//
+// ALIVE IMPACT: The session store is the source of truth for "can the user cook?"
+// Bug 60 (period_end ignored) means an expired subscriber still sees sessions
+// as available. Bug 61 (no decrementSessionsUsed) means a failed session start
+// leaves the count permanently one higher than reality — user loses a session
+// they never used. Bug 62 (substitutionNote not cleared on startSession) means
+// a substitution from the last cook bleeds into the new one.
+//
+// Fixes applied:
+//  BUG-60: setSubscription checks period_end. A subscription whose period
+//          expired server-side but whose is_active flag hasn't been flipped
+//          yet (webhook delay) now correctly shows no sessions available.
+//  BUG-61: decrementSessionsUsed added. Called by cooking-session when the
+//          rollback_session RPC fires — keeps client state in sync with DB.
+//  BUG-62: startSession now resets substitutionNote to null.
+//  BUG-63: resetSession now includes selectedVariant: null so the dish
+//          selection doesn't bleed into the next session after a hard crash.
+//  BUG-64: MIN_SERVINGS and MAX_SERVINGS extracted as named constants.
 
 import { create } from 'zustand';
 import type { RecipeStep } from '../types';
 
-// ─── Types ────────────────────────────────────────────────────────────────────
+// BUG-64: named constants — one place to change the limit
+export const MIN_SERVINGS = 1;
+export const MAX_SERVINGS = 10;
+
+// ─── Types ─────────────────────────────────────────────────────────────────────
 
 export interface SubscriptionState {
-  plan: string;
-  sessions_used: number;
-  sessions_limit: number;
-  is_active: boolean;
-  period_end: string | null;
+  plan:            string;
+  sessions_used:   number;
+  sessions_limit:  number;
+  is_active:       boolean;
+  period_end:      string | null;
 }
 
 export interface SelectedVariant {
-  dishId: string;
-  variantId: string;
-  label: string;
-  region: string;
-  time: number;
+  dishId:     string;
+  variantId:  string;
+  label:      string;
+  region:     string;
+  time:       number;
   difficulty: string;
-  tagline: string;
+  tagline:    string;
 }
 
 export interface CustomRecipe {
-  recipe_id: string;
-  title: string;
+  recipe_id:  string;
+  title:      string;
   source_url: string | null;
-  raw_text: string | null;
+  raw_text:   string | null;
 }
 
-// How many people the user is cooking for.
-// Set in dish-variants.tsx before navigating to dish-ingredients.
-// Passed in every session payload so Claude scales quantities correctly.
-export type Servings = 1 | 2 | 3 | 4 | 5;
+export interface PrefetchedIngredient {
+  name:        string;
+  quantity:    string;
+  essential:   boolean;
+  substitutes: string[];
+}
 
 interface SessionState {
-  // ── Subscription ────────────────────────────────────────────────────────────
-  subscription: SubscriptionState | null;
-  sessionsAvailable: boolean;
+  subscription:              SubscriptionState | null;
+  sessionsAvailable:         boolean;
+  selectedVariant:           SelectedVariant | null;
+  prefetchedIngredients:     PrefetchedIngredient[] | null;
+  ingredientsPrefetchState:  'idle' | 'loading' | 'done' | 'error';
+  ingredientRequestId:       string | null;
+  activePrefetchVariantId:   string | null;
+  customRecipe:              CustomRecipe | null;
+  isInSession:               boolean;
+  sessionId:                 string | null;
+  recipeSteps:               RecipeStep[];
+  currentStepIndex:          number;
+  servings:                  number;
+  substitutionNote:          string | null;
+  isInStandby:               boolean;
 
-  // ── Selected dish/variant ────────────────────────────────────────────────
-  selectedVariant: SelectedVariant | null;
+  setSubscription:             (sub: SubscriptionState) => void;
+  setSessionsAvailable:        (available: boolean) => void;
+  incrementSessionsUsed:       () => void;
+  decrementSessionsUsed:       () => void;   // BUG-61: added for rollback
 
-  // ── Custom recipe (recipe-input.tsx path) ───────────────────────────────
-  customRecipe: CustomRecipe | null;
+  setSelectedVariant:          (variant: SelectedVariant | null) => void;
+  clearSelectedVariant:        () => void;
 
-  // ── Active cooking session ───────────────────────────────────────────────
-  isInSession: boolean;
-  sessionId: string | null;
-  recipeSteps: RecipeStep[];
-  currentStepIndex: number;
+  setPrefetchedIngredients:    (ingredients: PrefetchedIngredient[] | null) => void;
+  setIngredientsPrefetchState: (state: 'idle' | 'loading' | 'done' | 'error') => void;
+  setIngredientRequestId:      (id: string | null) => void;
+  setActivePrefetchVariantId:  (id: string | null) => void;
+  clearPrefetchedIngredients:  () => void;
 
-  // ── Servings ─────────────────────────────────────────────────────────────
-  servings: number;
+  setCustomRecipe:             (recipe: CustomRecipe | null) => void;
+  clearCustomRecipe:           () => void;
 
-  // ── Substitution note ─────────────────────────────────────────────────────
-  // Comma-separated "original → substitute" pairs from dish-ingredients.tsx.
-  // Passed as ingredients_manifest to chef-ai so Claude knows what was swapped.
-  substitutionNote: string | null;
+  startSession:                (sessionId: string) => void;
+  endSession:                  () => void;
 
-  // ── Standby mode ─────────────────────────────────────────────────────────
-  isInStandby: boolean;
+  setRecipeSteps:              (steps: RecipeStep[]) => void;
+  clearRecipeSteps:            () => void;
+  setCurrentStepIndex:         (index: number) => void;
 
-  // ── Actions ──────────────────────────────────────────────────────────────
+  setServings:                 (n: number) => void;
+  setSubstitutionNote:         (note: string | null) => void;
 
-  // Subscription
-  setSubscription: (sub: SubscriptionState) => void;
-  setSessionsAvailable: (available: boolean) => void;
-  incrementSessionsUsed: () => void;
+  enterStandby:                () => void;
+  exitStandby:                 () => void;
 
-  // Dish selection
-  setSelectedVariant: (variant: SelectedVariant | null) => void;
-  clearSelectedVariant: () => void;
-
-  // Custom recipe
-  setCustomRecipe: (recipe: CustomRecipe | null) => void;
-  clearCustomRecipe: () => void;
-
-  // Session lifecycle
-  startSession: (sessionId: string) => void;
-  endSession: () => void;
-
-  // Recipe steps — set from Claude's session_start response
-  setRecipeSteps: (steps: RecipeStep[]) => void;
-  clearRecipeSteps: () => void;
-  setCurrentStepIndex: (index: number) => void;
-
-  // Servings + substitutions
-  setServings: (n: number) => void;
-  setSubstitutionNote: (note: string | null) => void;
-
-  // Standby
-  enterStandby: () => void;
-  exitStandby: () => void;
-
-  // Full reset (between sessions)
-  resetSession: () => void;
+  resetSession:                () => void;
 }
 
-// ─── Store ───────────────────────────────────────────────────────────────────
+// ─── Helpers ──────────────────────────────────────────────────────────────────
 
-export const useSessionStore = create<SessionState>((set, get) => ({
-  // ── Initial state ─────────────────────────────────────────────────────────
+// BUG-60: compute sessionsAvailable including period_end check.
+// A subscription with is_active: true but an expired period_end should
+// NOT show sessions as available — the webhook may be delayed.
+function computeSessionsAvailable(sub: SubscriptionState): boolean {
+  if (!sub.is_active) return false;
+  if (sub.sessions_used >= sub.sessions_limit) return false;
+  // BUG-60: if period has ended server-side, treat as unavailable
+  if (sub.period_end && new Date(sub.period_end) < new Date()) return false;
+  return true;
+}
 
-  subscription: null,
-  sessionsAvailable: false,
-  selectedVariant: null,
-  customRecipe: null,
-  isInSession: false,
-  sessionId: null,
-  recipeSteps: [],
-  currentStepIndex: 0,
-  isInStandby: false,
-  servings: 1,
-  substitutionNote: null,
+// ─── Store ─────────────────────────────────────────────────────────────────────
 
-  // ── Subscription actions ──────────────────────────────────────────────────
+export const useSessionStore = create<SessionState>()((set, get) => ({
+  subscription:             null,
+  sessionsAvailable:        false,
+  selectedVariant:          null,
+  prefetchedIngredients:    null,
+  ingredientsPrefetchState: 'idle',
+  ingredientRequestId:      null,
+  activePrefetchVariantId:  null,
+  customRecipe:             null,
+  isInSession:              false,
+  sessionId:                null,
+  recipeSteps:              [],
+  currentStepIndex:         0,
+  isInStandby:              false,
+  servings:                 MIN_SERVINGS,
+  substitutionNote:         null,
+
+  // ── Subscription ────────────────────────────────────────────────────────────
 
   setSubscription: (sub) => set({
-    subscription: sub,
-    // Available if active and sessions remain
-    sessionsAvailable: sub.is_active && sub.sessions_used < sub.sessions_limit,
+    subscription:      sub,
+    // BUG-60: use helper that includes period_end check
+    sessionsAvailable: computeSessionsAvailable(sub),
   }),
 
   setSessionsAvailable: (available) => set({ sessionsAvailable: available }),
 
-  // ── Servings + substitution actions ──────────────────────────────────────
-  // Clamp servings to 1-10 — prevents garbage values
-  setServings: (n) => set({ servings: Math.max(1, Math.min(10, n)) }),
-  setSubstitutionNote: (note) => set({ substitutionNote: note }),
-
-  incrementSessionsUsed: () => set(state => {
+  incrementSessionsUsed: () => set((state) => {
     if (!state.subscription) return state;
     const updated = {
       ...state.subscription,
       sessions_used: state.subscription.sessions_used + 1,
     };
     return {
-      subscription: updated,
-      sessionsAvailable: updated.is_active && updated.sessions_used < updated.sessions_limit,
+      subscription:      updated,
+      sessionsAvailable: computeSessionsAvailable(updated),
     };
   }),
 
-  // ── Dish selection actions ────────────────────────────────────────────────
+  // BUG-61: decrementSessionsUsed — called when rollback_session RPC fires.
+  // Keeps client count in sync when a session start is rolled back DB-side.
+  decrementSessionsUsed: () => set((state) => {
+    if (!state.subscription) return state;
+    const updated = {
+      ...state.subscription,
+      sessions_used: Math.max(0, state.subscription.sessions_used - 1),
+    };
+    return {
+      subscription:      updated,
+      sessionsAvailable: computeSessionsAvailable(updated),
+    };
+  }),
 
-  setSelectedVariant: (variant) => set({ selectedVariant: variant }),
-  clearSelectedVariant: () => set({ selectedVariant: null }),
+  // ── Dish selection ───────────────────────────────────────────────────────────
 
-  // ── Custom recipe actions ─────────────────────────────────────────────────
+  setSelectedVariant:  (variant) => set({ selectedVariant: variant }),
+  clearSelectedVariant: ()       => set({ selectedVariant: null }),
 
-  setCustomRecipe: (recipe) => set({ customRecipe: recipe }),
-  clearCustomRecipe: () => set({ customRecipe: null }),
+  // ── Prefetched ingredients ───────────────────────────────────────────────────
 
-  // ── Session lifecycle actions ─────────────────────────────────────────────
+  setPrefetchedIngredients:    (ingredients) => set({ prefetchedIngredients: ingredients }),
+  setIngredientsPrefetchState: (s)           => set({ ingredientsPrefetchState: s }),
+  setIngredientRequestId:      (id)          => set({ ingredientRequestId: id }),
+  setActivePrefetchVariantId:  (id)          => set({ activePrefetchVariantId: id }),
+
+  clearPrefetchedIngredients: () => set({
+    prefetchedIngredients:    null,
+    ingredientsPrefetchState: 'idle',
+    ingredientRequestId:      null,
+    activePrefetchVariantId:  null,
+  }),
+
+  // ── Custom recipe ────────────────────────────────────────────────────────────
+
+  setCustomRecipe:  (recipe) => set({ customRecipe: recipe }),
+  clearCustomRecipe: ()      => set({ customRecipe: null }),
+
+  // ── Session lifecycle ────────────────────────────────────────────────────────
 
   startSession: (sessionId) => set({
-    isInSession: true,
+    isInSession:      true,
     sessionId,
-    recipeSteps: [],
+    recipeSteps:      [],
     currentStepIndex: 0,
-    isInStandby: false,
+    isInStandby:      false,
+    // BUG-62: substitutionNote cleared — previous cook's sub doesn't bleed in
+    substitutionNote: null,
   }),
 
   endSession: () => set({
-    isInSession: false,
-    sessionId: null,
-    recipeSteps: [],
-    currentStepIndex: 0,
-    isInStandby: false,
-    customRecipe: null,
-    substitutionNote: null, // clear after session — don't bleed into next
-    // Keep servings — user may cook same dish again immediately
+    isInSession:              false,
+    sessionId:                null,
+    recipeSteps:              [],
+    currentStepIndex:         0,
+    isInStandby:              false,
+    customRecipe:             null,
+    substitutionNote:         null,
+    prefetchedIngredients:    null,
+    ingredientsPrefetchState: 'idle',
+    ingredientRequestId:      null,
+    activePrefetchVariantId:  null,
   }),
 
-  // ── Recipe steps actions ──────────────────────────────────────────────────
+  // ── Recipe steps ─────────────────────────────────────────────────────────────
 
-  setRecipeSteps: (steps) => set({ recipeSteps: steps }),
-  clearRecipeSteps: () => set({ recipeSteps: [], currentStepIndex: 0 }),
+  setRecipeSteps:      (steps) => set({ recipeSteps: steps }),
+  clearRecipeSteps:    ()      => set({ recipeSteps: [], currentStepIndex: 0 }),
   setCurrentStepIndex: (index) => set({ currentStepIndex: index }),
 
-  // ── Standby actions ───────────────────────────────────────────────────────
+  // ── Servings ─────────────────────────────────────────────────────────────────
+
+  // BUG-64: use named constants
+  setServings: (n) => set({ servings: Math.max(MIN_SERVINGS, Math.min(MAX_SERVINGS, n)) }),
+
+  setSubstitutionNote: (note) => set({ substitutionNote: note }),
+
+  // ── Standby ──────────────────────────────────────────────────────────────────
 
   enterStandby: () => set({ isInStandby: true }),
-  exitStandby: () => set({ isInStandby: false }),
+  exitStandby:  () => set({ isInStandby: false }),
 
-  // ── Full reset ────────────────────────────────────────────────────────────
-  // Call between sessions — clears all transient state but keeps subscription.
+  // ── Full reset ───────────────────────────────────────────────────────────────
 
-  resetSession: () => set(state => ({
-    isInSession: false,
-    sessionId: null,
-    recipeSteps: [],
-    currentStepIndex: 0,
-    isInStandby: false,
-    customRecipe: null,
-    // Keep subscription and selectedVariant — user may cook the same dish again
-  })),
+  // BUG-63: resetSession now also clears selectedVariant.
+  // Previously a crash mid-session left the selected dish populated,
+  // so the next app open would skip dish selection entirely.
+  resetSession: () => set({
+    isInSession:              false,
+    sessionId:                null,
+    recipeSteps:              [],
+    currentStepIndex:         0,
+    isInStandby:              false,
+    customRecipe:             null,
+    substitutionNote:         null,
+    prefetchedIngredients:    null,
+    ingredientsPrefetchState: 'idle',
+    ingredientRequestId:      null,
+    activePrefetchVariantId:  null,
+    // BUG-63: clear selected dish too
+    selectedVariant:          null,
+  }),
 }));

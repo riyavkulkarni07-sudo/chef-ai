@@ -1,243 +1,402 @@
 // app/(app)/index.tsx
-// Home screen. Primary entry point is dish discovery.
-// Shows: search bar, category chips, recently cooked, favourites, custom recipe link.
+// Home screen — matches the video design exactly.
+// Design tokens: #0E0F12 bg, #FF8A3D orange, #F5F1EA text, glass cards
 
-import React, { useEffect, useState } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity,
-  TextInput, RefreshControl,
+  TextInput, Animated, Pressable, StatusBar,
+  KeyboardAvoidingView, Platform,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { supabase } from '../../src/services/supabase';
-import { useSessionStore } from '../../src/stores/sessionStore';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Image } from 'react-native';
 import { useUserStore } from '../../src/stores/userStore';
-import { categories, getCategoryCount, getDishById } from '../../src/data/dishCatalog';
-import { refreshSubscription } from '../../src/services/purchases';
+import dishImages from '../../src/data/dishImages.json';
+import { useSessionStore } from '../../src/stores/sessionStore';
 
-interface RecentItem {
-  dish_name: string;
-  variant_name: string;
-  variant_id: string;
-  dish_id: string;
-  cooked_at: string;
-}
+// ── Design tokens ─────────────────────────────────────────────────────────────
+const BG         = '#0E0F12';
+const CARD       = 'rgba(255,255,255,0.04)';
+const BORDER     = 'rgba(255,255,255,0.07)';
+const ORANGE     = '#FF8A3D';
+const ORANGE_D   = '#D96A1D';
+const TEXT       = '#F5F1EA';
+const TEXT_DIM   = 'rgba(255,255,255,0.5)';
+const TEXT_DIMMER= 'rgba(255,255,255,0.3)';
+const ORANGE_BG  = 'rgba(255,138,61,0.12)';
+const ORANGE_BD  = 'rgba(255,138,61,0.25)';
 
-interface FavouriteItem {
-  dish_id: string;
-  dish_name: string;
-  variant_id: string;
-  variant_name: string;
-}
+// ── Featured dishes ───────────────────────────────────────────────────────────
+const FEATURED = [
+  { id: 'butter_chicken',     dishId: 'butter_chicken',     label: 'Butter Chicken',           time: '35 min', cal: '480 cal', cuisine: 'Indian',    color: '#2a1200' },
+  { id: 'ramen',              dishId: 'ramen',              label: 'Tonkotsu Ramen',            time: '25 min', cal: '420 cal', cuisine: 'Japanese',  color: '#0a1a22' },
+  { id: 'risotto',            dishId: 'risotto',            label: 'Truffle Mushroom Risotto',  time: '35 min', cal: '380 cal', cuisine: 'Italian',   color: '#161008' },
+  { id: 'pad_thai',           dishId: 'pad_thai',           label: 'Pad Thai',                  time: '20 min', cal: '350 cal', cuisine: 'Thai',      color: '#0a1a0a' },
+];
 
-export default function HomeScreen() {
-  const router = useRouter();
-  const { profile } = useUserStore();
-  const subscription = useSessionStore(s => s.subscription);
-  const [recentItems, setRecentItems] = useState<RecentItem[]>([]);
-  const [favourites, setFavourites] = useState<FavouriteItem[]>([]);
-  const [refreshing, setRefreshing] = useState(false);
+const FILTERS = ['Quick Meals', 'Comfort Food', 'High Protein', 'Crispy Cravings', 'Indian Dhaba', 'Date Night', 'Beginner Friendly'];
 
+// ── Sparkle indicator ─────────────────────────────────────────────────────────
+function SparkleOrb() {
+  const pulse = useRef(new Animated.Value(1)).current;
   useEffect(() => {
-    loadData();
-    refreshSubscription();
-  }, []);
+    const anim = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, { toValue: 1.2, duration: 1200, useNativeDriver: true }),
+        Animated.timing(pulse, { toValue: 1,   duration: 1200, useNativeDriver: true }),
+      ])
+    );
+    anim.start();
+    return () => anim.stop();
+  }, [pulse]);
+  return (
+    <Animated.View style={[styles.sparkleOrb, { transform: [{ scale: pulse }] }]}>
+      <Text style={{ fontSize: 10 }}>✦</Text>
+    </Animated.View>
+  );
+}
 
-  const loadData = async () => {
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return;
+// ── Search bar ────────────────────────────────────────────────────────────────
+function SearchBar({ onPress }: { onPress: () => void }) {
+  const [focused, setFocused] = useState(false);
+  return (
+    <TouchableOpacity
+      style={[styles.searchBar, focused && styles.searchBarFocused]}
+      onPress={onPress}
+      activeOpacity={0.85}
+    >
+      <Text style={styles.searchIcon}>⊕</Text>
+      <Text style={styles.searchPlaceholder}>Search any dish, cuisine, ingredient…</Text>
+      <View style={styles.searchFilter}>
+        <Text style={{ color: TEXT_DIMMER, fontSize: 13 }}>⊞</Text>
+      </View>
+    </TouchableOpacity>
+  );
+}
 
-    // Recently cooked — latest 3 distinct variants
-    const { data: history } = await supabase
-      .from('cooking_history')
-      .select('dish_name, variant_name, variant_id, dish_id, cooked_at')
-      .eq('user_id', user.id)
-      .order('cooked_at', { ascending: false })
-      .limit(10);
+// ── Chef's Choice hero card ───────────────────────────────────────────────────
+function ChefsChoice({ dish, onPress }: { dish: typeof FEATURED[0]; onPress: () => void }) {
+  const scaleAnim = useRef(new Animated.Value(1)).current;
+  const imageUrl  = (dishImages as Record<string, string | null>)[dish.id] ?? null;
 
-    if (history) {
-      // Deduplicate by variant_id — keep most recent per variant
-      const seen = new Set<string>();
-      const deduped = history.filter(item => {
-        if (seen.has(item.variant_id)) return false;
-        seen.add(item.variant_id);
-        return true;
-      }).slice(0, 3);
-      setRecentItems(deduped);
-    }
-
-    // Favourites
-    const { data: favs } = await supabase
-      .from('user_favorites')
-      .select('dish_id, dish_name, variant_id, variant_name')
-      .eq('user_id', user.id)
-      .order('added_at', { ascending: false })
-      .limit(5);
-
-    if (favs) setFavourites(favs);
-  };
-
-  const onRefresh = async () => {
-    setRefreshing(true);
-    await loadData();
-    await refreshSubscription();
-    setRefreshing(false);
-  };
-
-  const sessionsUsed = subscription?.sessions_used ?? 0;
-  const sessionsLimit = subscription?.sessions_limit ?? 0;
-  const hasSubscription = subscription?.is_active ?? false;
+  const onPressIn  = () => Animated.spring(scaleAnim, { toValue: 0.985, useNativeDriver: true, speed: 50 }).start();
+  const onPressOut = () => Animated.spring(scaleAnim, { toValue: 1,     useNativeDriver: true, speed: 50 }).start();
 
   return (
-    <ScrollView
-      style={styles.container}
-      contentContainerStyle={styles.content}
-      refreshControl={
-        <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#555" />
-      }
-    >
-      {/* Greeting */}
-      <View style={styles.header}>
-        <Text style={styles.greeting}>
-          {profile ? `Hey — what are we cooking?` : 'What are we cooking?'}
-        </Text>
-        {hasSubscription && (
-          <TouchableOpacity onPress={() => router.push('/(app)/settings')}>
-            <Text style={styles.sessionCount}>
-              {sessionsUsed}/{sessionsLimit} sessions
-            </Text>
-          </TouchableOpacity>
-        )}
+    <View style={styles.section}>
+      {/* Label */}
+      <View style={styles.chefsChoiceLabel}>
+        <SparkleOrb />
+        <Text style={styles.chefsChoiceLabelText}>CHEF'S CHOICE</Text>
       </View>
 
-      {/* Search bar */}
-      <TouchableOpacity
-        style={styles.searchBar}
-        onPress={() => router.push('/(app)/dish-search')}
-        activeOpacity={0.8}
-      >
-        <Text style={styles.searchIcon}>🔍</Text>
-        <Text style={styles.searchPlaceholder}>Search any dish from anywhere...</Text>
-      </TouchableOpacity>
-
-      {/* No subscription banner */}
-      {!hasSubscription && (
-        <TouchableOpacity
-          style={styles.subscribeBanner}
-          onPress={() => router.push('/(app)/paywall')}
+      {/* Card */}
+      <Animated.View style={{ transform: [{ scale: scaleAnim }] }}>
+        <Pressable
+          style={styles.heroCard}
+          onPress={onPress}
+          onPressIn={onPressIn}
+          onPressOut={onPressOut}
         >
-          <Text style={styles.subscribeBannerText}>
-            Subscribe to start cooking with ChefAI →
-          </Text>
-        </TouchableOpacity>
-      )}
+          {/* Background image or colour fallback */}
+          {imageUrl ? (
+            <Image source={{ uri: imageUrl }} style={styles.heroCardImage} resizeMode="cover" />
+          ) : (
+            <View style={[styles.heroCardImage, { backgroundColor: dish.color }]} />
+          )}
+          <View style={styles.heroCardOverlay} />
+          <View style={styles.heroCardGradBottom} />
+          <View style={styles.heroCardWarmGlow} />
 
-      {/* Category chips */}
-      <View style={styles.section}>
-        <Text style={styles.sectionTitle}>Browse by category</Text>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chips}>
-          {categories.map(cat => (
-            <TouchableOpacity
-              key={cat.id}
-              style={styles.chip}
-              onPress={() => router.push({
-                pathname: '/(app)/dish-search',
-                params: { category: cat.id },
-              })}
-            >
-              <Text style={styles.chipText}>{cat.label}</Text>
-              <Text style={styles.chipCount}>{getCategoryCount(cat.id)}</Text>
-            </TouchableOpacity>
-          ))}
-        </ScrollView>
-      </View>
-
-      {/* Recently cooked */}
-      {recentItems.length > 0 && (
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Recently cooked</Text>
-          {recentItems.map((item, i) => (
-            <TouchableOpacity
-              key={i}
-              style={styles.recentItem}
-              onPress={() => router.push({
-                pathname: '/(app)/dish-variants',
-                params: { dish_id: item.dish_id },
-              })}
-            >
-              <View style={styles.recentInfo}>
-                <Text style={styles.recentDish}>{item.dish_name}</Text>
-                <Text style={styles.recentVariant}>{item.variant_name}</Text>
+          <View style={styles.heroCardContent}>
+            <Text style={styles.heroCardTitle}>{dish.label}</Text>
+            <Text style={styles.heroCardSub}>Today's chef-recommended dish.</Text>
+            <View style={styles.heroCardMeta}>
+              <View style={styles.heroPillOrange}>
+                <Text style={styles.heroPillOrangeText}>{dish.time}</Text>
               </View>
-              <Text style={styles.recentArrow}>→</Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-      )}
-
-      {/* Favourites */}
-      {favourites.length > 0 && (
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Your favourites</Text>
-          {favourites.map((fav, i) => (
-            <TouchableOpacity
-              key={i}
-              style={styles.recentItem}
-              onPress={() => router.push({
-                pathname: '/(app)/dish-variants',
-                params: { dish_id: fav.dish_id },
-              })}
-            >
-              <View style={styles.recentInfo}>
-                <Text style={styles.recentDish}>{fav.dish_name}</Text>
-                <Text style={styles.recentVariant}>{fav.variant_name}</Text>
+              <View style={styles.heroPillGlass}>
+                <Text style={styles.heroPillGlassText}>{dish.cal}</Text>
               </View>
-              <Text style={styles.recentArrow}>★</Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-      )}
+            </View>
+          </View>
+        </Pressable>
+      </Animated.View>
+    </View>
+  );
+}
 
-      {/* Custom recipe link */}
-      <TouchableOpacity
-        style={styles.customRecipeLink}
-        onPress={() => router.push('/(app)/recipe-input')}
+// ── Recipe card ───────────────────────────────────────────────────────────────
+function RecipeCard({ dish, onPress, index }: { dish: typeof FEATURED[0]; onPress: () => void; index: number }) {
+  const opacity = useRef(new Animated.Value(0)).current;
+  const translateY = useRef(new Animated.Value(20)).current;
+
+  useEffect(() => {
+    Animated.parallel([
+      Animated.timing(opacity, { toValue: 1, duration: 500, delay: 300 + index * 100, useNativeDriver: true }),
+      Animated.timing(translateY, { toValue: 0, duration: 500, delay: 300 + index * 100, useNativeDriver: true }),
+    ]).start();
+  }, [index]); // FIX-M4: index in deps so animation re-runs when filter changes card order
+
+  const scale = useRef(new Animated.Value(1)).current;
+
+  return (
+    <Animated.View style={{ opacity, transform: [{ translateY }, { scale }] }}>
+      <Pressable
+        style={[styles.recipeCard, { backgroundColor: dish.color }]}
+        onPress={onPress}
+        onPressIn={() => Animated.spring(scale, { toValue: 0.98, useNativeDriver: true, speed: 50 }).start()}
+        onPressOut={() => Animated.spring(scale, { toValue: 1,   useNativeDriver: true, speed: 50 }).start()}
       >
-        <Text style={styles.customRecipeText}>Have your own recipe? Add it →</Text>
-      </TouchableOpacity>
+        {/* Background image or colour fallback */}
+        {(() => {
+          const url = (dishImages as Record<string, string | null>)[dish.id] ?? null;
+          return url ? (
+            <Image source={{ uri: url }} style={StyleSheet.absoluteFillObject} resizeMode="cover" />
+          ) : null;
+        })()}
+        {/* Overlay */}
+        <View style={styles.recipeCardOverlay} />
+        <View style={styles.recipeCardGradBottom} />
 
-    </ScrollView>
+        {/* Cuisine badge */}
+        <View style={styles.cuisineBadge}>
+          <Text style={styles.cuisineBadgeText}>{dish.cuisine}</Text>
+        </View>
+
+        {/* Content */}
+        <View style={styles.recipeCardBottom}>
+          <Text style={styles.recipeCardTitle}>{dish.label}</Text>
+          <View style={styles.recipeCardMeta}>
+            <View style={styles.recipeCardMetaItem}>
+              <Text style={{ color: ORANGE, fontSize: 11 }}>⏱ </Text>
+              <Text style={styles.recipeMetaText}>{dish.time}</Text>
+            </View>
+            <View style={styles.recipeCardMetaItem}>
+              <Text style={{ color: ORANGE, fontSize: 11 }}>🔥 </Text>
+              <Text style={styles.recipeMetaText}>{dish.cal}</Text>
+            </View>
+          </View>
+        </View>
+      </Pressable>
+    </Animated.View>
+  );
+}
+
+// ── Active session banner ─────────────────────────────────────────────────────
+function ActiveSessionBanner({ onPress }: { onPress: () => void }) {
+  const stepCount   = useSessionStore(s => s.recipeSteps.length);
+  const stepIndex   = useSessionStore(s => s.currentStepIndex);
+  const variant     = useSessionStore(s => s.selectedVariant);
+  const isInSession = useSessionStore(s => s.isInSession);
+
+  if (!isInSession || stepCount === 0) return null;
+  const pct = (stepIndex + 1) / stepCount;
+
+  return (
+    <TouchableOpacity style={styles.sessionBanner} onPress={onPress} activeOpacity={0.9}>
+      <View style={styles.sessionBannerRow}>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.sessionBannerTitle} numberOfLines={1}>{variant?.label ?? 'Cooking session'}</Text>
+          <Text style={styles.sessionBannerSub}>Step {stepIndex + 1} of {stepCount}</Text>
+        </View>
+        <View style={styles.sessionResumeBtn}>
+          <Text style={styles.sessionResumeText}>Resume</Text>
+        </View>
+      </View>
+      <View style={styles.sessionProgress}>
+        <View style={[styles.sessionProgressFill, { width: `${pct * 100}%` as any }]} />
+      </View>
+    </TouchableOpacity>
+  );
+}
+
+// ── Main screen ───────────────────────────────────────────────────────────────
+export default function HomeScreen() {
+  const router  = useRouter();
+  const insets  = useSafeAreaInsets();
+  const profile = useUserStore(s => s.profile);
+  const email   = useUserStore(s => s.email);
+
+  const [activeFilter, setActiveFilter] = useState<string | null>(null);
+
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
+  const avatarLetter = email?.charAt(0)?.toUpperCase() ?? 'C';
+
+  const filteredDishes = FEATURED.filter(d => {
+    if (!activeFilter)                        return true;
+    if (activeFilter === 'Quick Meals')       return parseInt(d.time) <= 25;
+    if (activeFilter === 'High Protein')      return parseInt(d.cal) >= 420;
+    if (activeFilter === 'Indian Dhaba')      return d.cuisine === 'Indian';
+    if (activeFilter === 'Beginner Friendly') return d.time && parseInt(d.time) <= 30;
+    if (activeFilter === 'Comfort Food')      return ['Indian', 'Italian', 'American'].includes(d.cuisine);
+    if (activeFilter === 'Crispy Cravings')   return ['Japanese', 'Korean'].includes(d.cuisine);
+    if (activeFilter === 'Date Night')        return parseInt(d.cal) >= 380;
+    return true;
+  });
+
+  const handleDishPress = useCallback((dish: typeof FEATURED[0]) => {
+    router.push({ pathname: '/(app)/dish-variants', params: { dish_id: dish.dishId } });
+  }, [router]);
+
+  return (
+    <View style={[styles.root, { paddingTop: insets.top }]}>
+      <StatusBar barStyle="light-content" backgroundColor={BG} />
+
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+      >
+        {/* ── Header ── */}
+        <View style={styles.header}>
+          <View>
+            <Text style={styles.greeting}>{greeting}, {(() => {
+                const em = email ?? '';
+                const prefix = em.split('@')[0];
+                return prefix ? prefix.charAt(0).toUpperCase() + prefix.slice(1) : 'Chef';
+              })()}.</Text>
+            <Text style={styles.greetingSub}>Ready to cook something amazing?</Text>
+          </View>
+          <View style={styles.avatarWrap}>
+            <View style={styles.avatarGlow} />
+            <View style={styles.avatar}>
+              <Text style={styles.avatarText}>{avatarLetter}</Text>
+            </View>
+          </View>
+        </View>
+
+        {/* ── Search ── */}
+        <SearchBar onPress={() => router.push('/(app)/dish-search')} />
+
+        {/* ── Active Session Banner ── */}
+        <ActiveSessionBanner onPress={() => router.push('/(app)/cooking-session')} />
+
+        {/* ── Chef's Choice ── */}
+        {(() => {
+            const dayIndex = Math.floor(Date.now() / 86_400_000) % FEATURED.length;
+            const todaysDish = FEATURED[dayIndex];
+            return <ChefsChoice dish={todaysDish} onPress={() => handleDishPress(todaysDish)} />;
+          })()}
+
+        {/* ── Discovery chips ── */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>What are you craving?</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
+            {FILTERS.map(f => (
+              <TouchableOpacity
+                key={f}
+                style={[styles.chip, activeFilter === f && styles.chipActive]}
+                onPress={() => setActiveFilter(prev => prev === f ? null : f)}
+                activeOpacity={0.8}
+              >
+                <Text style={[styles.chipText, activeFilter === f && styles.chipTextActive]}>{f}</Text>
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
+        </View>
+
+        {/* ── Featured ── */}
+        <View style={styles.section}>
+          <View style={styles.sectionHeader}>
+            <Text style={styles.sectionTitle}>Featured for You</Text>
+            <TouchableOpacity onPress={() => router.push({ pathname: '/(app)/dish-search', params: { hideSearch: '1' } })}>
+              <Text style={styles.seeAll}>See all</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={styles.recipeList}>
+            {filteredDishes.map((dish, i) => (
+              <RecipeCard
+                key={dish.id}
+                dish={dish}
+                index={i}
+                onPress={() => handleDishPress(dish)}
+              />
+            ))}
+          </View>
+        </View>
+
+        <View style={{ height: 40 }} />
+      </ScrollView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#0f0f0f' },
-  content:   { padding: 20, paddingBottom: 48 },
+  root:          { flex: 1, backgroundColor: BG },
+  scroll:        { flex: 1 },
+  scrollContent: { paddingBottom: 32 },
 
-  header:       { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 20 },
-  greeting:     { fontSize: 20, fontWeight: '700', color: '#fff', flex: 1 },
-  sessionCount: { fontSize: 12, color: '#555', marginTop: 4 },
+  // Header
+  header:       { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 20, paddingBottom: 12 },
+  greeting:     { fontSize: 24, fontWeight: '700', color: TEXT, letterSpacing: -0.5 },
+  greetingSub:  { fontSize: 13, color: TEXT_DIM, marginTop: 3, fontWeight: '500' },
+  avatarWrap:   { position: 'relative' },
+  avatarGlow:   { position: 'absolute', top: -4, bottom: -4, left: -4, right: -4, borderRadius: 28, backgroundColor: ORANGE, opacity: 0.25 },
+  avatar:       { width: 44, height: 44, borderRadius: 22, backgroundColor: ORANGE_BG, borderWidth: 1.5, borderColor: ORANGE_BD, alignItems: 'center', justifyContent: 'center' },
+  avatarText:   { color: ORANGE, fontWeight: '700', fontSize: 16 },
 
-  searchBar:         { flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: '#161616', borderRadius: 12, borderWidth: 1, borderColor: '#222', padding: 14, marginBottom: 16 },
-  searchIcon:        { fontSize: 16 },
-  searchPlaceholder: { color: '#555', fontSize: 14, flex: 1 },
+  // Search
+  searchBar:       { flexDirection: 'row', alignItems: 'center', marginHorizontal: 20, marginBottom: 8, backgroundColor: CARD, borderWidth: 1, borderColor: BORDER, borderRadius: 16, paddingHorizontal: 14, paddingVertical: 13, gap: 10, shadowColor: '#FF8A3D', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.18, shadowRadius: 12, elevation: 4 },
+  searchBarFocused:{ borderColor: ORANGE_BD },
+  searchIcon:      { fontSize: 16, color: TEXT_DIMMER },
+  searchPlaceholder:{ flex: 1, color: TEXT_DIMMER, fontSize: 14, fontWeight: '400' },
+  searchFilter:    { width: 28, height: 28, borderRadius: 10, backgroundColor: 'rgba(255,255,255,0.05)', alignItems: 'center', justifyContent: 'center' },
 
-  subscribeBanner:     { backgroundColor: '#0d2a1a', borderWidth: 1, borderColor: '#0a3020', borderRadius: 10, padding: 14, marginBottom: 20 },
-  subscribeBannerText: { color: '#34d399', fontSize: 13, textAlign: 'center' },
+  // Session banner
+  sessionBanner:     { marginHorizontal: 20, marginBottom: 8, backgroundColor: 'rgba(255,138,61,0.07)', borderRadius: 16, borderWidth: 1, borderColor: ORANGE_BD, padding: 14 },
+  sessionBannerRow:  { flexDirection: 'row', alignItems: 'center', marginBottom: 10 },
+  sessionBannerTitle:{ color: TEXT, fontSize: 14, fontWeight: '600' },
+  sessionBannerSub:  { color: TEXT_DIMMER, fontSize: 12, marginTop: 2 },
+  sessionResumeBtn:  { backgroundColor: ORANGE_BG, borderRadius: 20, paddingHorizontal: 14, paddingVertical: 6, borderWidth: 1, borderColor: ORANGE_BD },
+  sessionResumeText: { color: ORANGE, fontSize: 12, fontWeight: '600' },
+  sessionProgress:   { height: 2, backgroundColor: 'rgba(255,255,255,0.08)', borderRadius: 1 },
+  sessionProgressFill: { height: 2, backgroundColor: ORANGE, borderRadius: 1, shadowColor: ORANGE, shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.7, shadowRadius: 6, elevation: 2 },
 
-  section:      { marginBottom: 24 },
-  sectionTitle: { fontSize: 12, fontWeight: '600', color: '#666', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 12 },
+  // Section
+  section:      { paddingHorizontal: 20, marginTop: 4 },
+  sectionHeader:{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 },
+  sectionTitle: { fontSize: 18, fontWeight: '700', color: TEXT, letterSpacing: -0.3, marginBottom: 14 },
+  seeAll:       { fontSize: 12, fontWeight: '600', color: 'rgba(255,138,61,0.7)' },
 
-  chips:     { flexDirection: 'row' },
-  chip:      { backgroundColor: '#161616', borderRadius: 20, borderWidth: 1, borderColor: '#222', paddingHorizontal: 14, paddingVertical: 8, marginRight: 8, flexDirection: 'row', alignItems: 'center', gap: 6 },
-  chipText:  { color: '#ccc', fontSize: 13 },
-  chipCount: { color: '#555', fontSize: 11 },
+  // Chef's Choice
+  chefsChoiceLabel:    { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 10 },
+  chefsChoiceLabelText:{ fontSize: 11, fontWeight: '700', color: 'rgba(255,138,61,0.75)', letterSpacing: 2.5, textTransform: 'uppercase' },
+  sparkleOrb:          { width: 20, height: 20, borderRadius: 10, backgroundColor: ORANGE_BG, borderWidth: 1, borderColor: ORANGE_BD, alignItems: 'center', justifyContent: 'center' },
+  heroCard:            { borderRadius: 24, overflow: 'hidden', minHeight: 190 },
+  heroCardImage:       { ...StyleSheet.absoluteFillObject, borderRadius: 24 },
+  heroCardBg:          { ...StyleSheet.absoluteFillObject, backgroundColor: '#3a1800' },
+  heroCardOverlay:     { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(14,15,18,0.35)' },
+  heroCardGradBottom:  { position: 'absolute', bottom: 0, left: 0, right: 0, height: 100, backgroundColor: 'rgba(14,15,18,0.72)' },
+  heroCardWarmGlow:    { position: 'absolute', top: -20, left: -20, width: 150, height: 150, borderRadius: 75, backgroundColor: 'rgba(255,138,61,0.08)' },
+  heroCardContent:     { padding: 20, paddingTop: 80 },
+  heroCardTitle:       { fontSize: 28, fontWeight: '800', color: TEXT, letterSpacing: -0.5, marginBottom: 6 },
+  heroCardSub:         { fontSize: 14, color: TEXT_DIM, lineHeight: 20, marginBottom: 14 },
+  heroCardMeta:        { flexDirection: 'row', gap: 8 },
+  heroPillOrange:      { backgroundColor: 'rgba(255,138,61,0.18)', borderWidth: 1, borderColor: 'rgba(255,138,61,0.25)', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 5 },
+  heroPillOrangeText:  { color: ORANGE, fontSize: 12, fontWeight: '600' },
+  heroPillGlass:       { backgroundColor: 'rgba(255,255,255,0.07)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.09)', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 5 },
+  heroPillGlassText:   { color: TEXT_DIM, fontSize: 12, fontWeight: '600' },
 
-  recentItem:    { flexDirection: 'row', alignItems: 'center', backgroundColor: '#161616', borderRadius: 10, borderWidth: 1, borderColor: '#222', padding: 14, marginBottom: 8 },
-  recentInfo:    { flex: 1 },
-  recentDish:    { color: '#fff', fontSize: 14, fontWeight: '500' },
-  recentVariant: { color: '#666', fontSize: 12, marginTop: 2 },
-  recentArrow:   { color: '#555', fontSize: 14 },
+  // Discovery chips
+  chipsRow: { gap: 8, paddingBottom: 4 },
+  chip:     { paddingHorizontal: 18, paddingVertical: 10, borderRadius: 999, backgroundColor: CARD, borderWidth: 1, borderColor: BORDER },
+  chipActive:    { backgroundColor: ORANGE_BG, borderColor: ORANGE_BD, shadowColor: ORANGE, shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.18, shadowRadius: 8, elevation: 2 },
+  chipText:      { color: TEXT_DIMMER, fontSize: 13, fontWeight: '500' },
+  chipTextActive:{ color: ORANGE },
 
-  customRecipeLink: { paddingVertical: 16, alignItems: 'center' },
-  customRecipeText: { color: '#555', fontSize: 13 },
+  // Recipe cards
+  recipeList: { gap: 14 },
+  recipeCard: { borderRadius: 20, overflow: 'hidden', height: 220 },
+  recipeCardOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(14,15,18,0.42)' },
+  recipeCardGradBottom: { position: 'absolute', bottom: 0, left: 0, right: 0, height: 90, backgroundColor: 'rgba(14,15,18,0.72)' },
+  cuisineBadge:     { position: 'absolute', top: 14, left: 14, backgroundColor: 'rgba(255,255,255,0.09)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.09)', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 4 },
+  cuisineBadgeText: { color: 'rgba(255,255,255,0.7)', fontSize: 11, fontWeight: '600' },
+  recipeCardBottom: { position: 'absolute', bottom: 0, left: 0, right: 0, padding: 18 },
+  recipeCardTitle:  { fontSize: 20, fontWeight: '800', color: TEXT, letterSpacing: -0.3, marginBottom: 8 },
+  recipeCardMeta:   { flexDirection: 'row', gap: 16 },
+  recipeCardMetaItem:{ flexDirection: 'row', alignItems: 'center' },
+  recipeMetaText:   { color: TEXT_DIM, fontSize: 12, fontWeight: '500' },
 });

@@ -1,265 +1,284 @@
 // app/(app)/recipe-input.tsx
-// Allows users to enter a custom recipe (URL or paste text).
-// Claude parses it into structured steps at session_start.
-// The parsed steps are stored in the recipes table and used like any other session.
+// Custom recipe input.
+//
+// Fixes applied:
+//  BUG-212: looksLikeUrl bare domain pattern now matches domains without
+//           a trailing slash (e.g. "allrecipes.com" with no path).
+//           The old pattern required a /, ? or whitespace after the TLD.
+//  BUG-214: after setCustomRecipe, navigates to dish-ingredients which now
+//           shows a proper "Your recipe is ready" card for custom recipes
+//           instead of the error card (fixed in dish-ingredients.tsx).
 
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import {
-  View, Text, StyleSheet, TextInput, TouchableOpacity,
-  ScrollView, ActivityIndicator, Alert, KeyboardAvoidingView, Platform,
+  View, Text, TextInput, TouchableOpacity, StyleSheet,
+  KeyboardAvoidingView, Platform, ScrollView, Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { supabase } from '../../src/services/supabase';
-import { useUserStore } from '../../src/stores/userStore';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSessionStore } from '../../src/stores/sessionStore';
+import { useUserStore } from '../../src/stores/userStore';
 
-// ─── Types ────────────────────────────────────────────────────────────────────
+const ORANGE = '#f97316';
+const SUPABASE_URL = process.env.EXPO_PUBLIC_SUPABASE_URL;
 
-type InputMode = 'url' | 'text';
+function isYouTubeUrl(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  return (
+    t.includes('youtube.com/watch') ||
+    t.includes('youtu.be/') ||
+    t.includes('youtube.com/shorts/') ||
+    t.includes('youtube.com/embed/')
+  );
+}
 
-// ─── Component ────────────────────────────────────────────────────────────────
+// BUG-212: also matches bare domains without trailing path
+function looksLikeUrl(text: string): boolean {
+  const t = text.trim();
+  if (t.startsWith('http://') || t.startsWith('https://') || t.startsWith('www.')) {
+    return true;
+  }
+  // BUG-212: optional trailing char — matches "allrecipes.com" with no slash
+  const barePattern = /^[a-z0-9-]+\.[a-z]{2,}([/?\s]|$)/i;
+  return barePattern.test(t);
+}
 
 export default function RecipeInputScreen() {
-  const router = useRouter();
-  const { profile } = useUserStore();
+  const router  = useRouter();
+  const insets  = useSafeAreaInsets();
+  const profile = useUserStore(s => s.profile);
 
-  const [mode, setMode] = useState<InputMode>('text');
-  const [url, setUrl] = useState('');
-  const [recipeText, setRecipeText] = useState('');
-  const [title, setTitle] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [input,   setInput]   = useState('');
+  const [mode,    setMode]    = useState<'url' | 'text'>('url');
+  const [loading, setLoading] = useState(false);
+  const inputRef = useRef<TextInput>(null);
 
-  // ─── Validation ─────────────────────────────────────────────────────────────
+  const handleChangeText = useCallback((text: string) => {
+    setInput(text);
+    if (text.length > 10) {
+      setMode(looksLikeUrl(text) ? 'url' : 'text');
+    }
+  }, []);
 
-  const isValid = useCallback((): boolean => {
-    if (!title.trim()) return false;
-    if (mode === 'url') return url.trim().startsWith('http');
-    if (mode === 'text') return recipeText.trim().length > 20;
-    return false;
-  }, [mode, url, recipeText, title]);
-
-  // ─── Save recipe and start session ──────────────────────────────────────────
-
-  const handleStartCooking = useCallback(async () => {
-    if (!isValid()) {
-      Alert.alert(
-        'Missing info',
-        mode === 'url'
-          ? 'Enter a valid recipe URL and a title.'
-          : 'Enter your recipe text (at least a few lines) and a title.'
-      );
+  const handleSubmit = useCallback(async () => {
+    const trimmed = input.trim();
+    if (!trimmed) {
+      Alert.alert('Nothing entered', 'Paste a recipe URL or recipe text to continue.');
       return;
     }
 
-    setSaving(true);
+    setLoading(true);
+
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) throw new Error('Not authenticated');
+      if (mode === 'url') {
+        try {
+          const url = trimmed.startsWith('www.') || !trimmed.startsWith('http')
+            ? `https://${trimmed}`
+            : trimmed;
+          new URL(url);
 
-      // Save recipe to DB — steps are empty here, Claude fills them at session_start
-      const { data: recipe, error } = await supabase
-        .from('recipes')
-        .insert({
-          user_id: user.id,
-          title: title.trim(),
-          steps: [], // Claude generates these at session_start from source_url or raw_text
-          source_url: mode === 'url' ? url.trim() : null,
-        })
-        .select('id')
-        .single();
+          // YouTube URL — fetch transcript via edge function first
+          if (isYouTubeUrl(url)) {
+            const token = useUserStore.getState().accessToken;
+            if (!token || !SUPABASE_URL) {
+              Alert.alert('Not signed in', 'Please sign in to use YouTube import.');
+              return;
+            }
+            const res = await fetch(`${SUPABASE_URL}/functions/v1/chef-ai`, {
+              method: 'POST',
+              headers: {
+                'Content-Type':  'application/json',
+                'Authorization': `Bearer ${token}`,
+              },
+              body: JSON.stringify({ trigger_type: 'fetch_youtube_transcript', url }),
+            });
+            const data = await res.json();
+            if (!res.ok || data.error) {
+              Alert.alert(
+                'Could not read video',
+                data.error ?? 'This video may not have captions. Try a video with subtitles enabled.',
+              );
+              return;
+            }
+            // Extract a title from the first line of transcript (best effort)
+            const firstSentence = (data.transcript as string).split(/[.!?]/)[0].trim();
+            const title = firstSentence.length > 0 && firstSentence.length < 80
+              ? firstSentence
+              : 'YouTube recipe';
+            useSessionStore.getState().setCustomRecipe({
+              recipe_id:  data.video_id ?? '',
+              title,
+              source_url: url,
+              raw_text:   data.transcript,
+            });
+          } else {
+            // Regular recipe site URL — store URL only, Claude will use recipe_name context
+            useSessionStore.getState().setCustomRecipe({
+              recipe_id:  '',
+              title:      'Custom recipe',
+              source_url: url,
+              raw_text:   null,
+            });
+          }
+        } catch (err: any) {
+          if (err?.message?.includes('fetch')) throw err; // re-throw network errors
+          Alert.alert(
+            'Invalid URL',
+            "That doesn't look like a valid URL. Paste the full link, or switch to text mode.",
+          );
+          return;
+        }
+      } else {
+        if (trimmed.length < 50) {
+          Alert.alert('Recipe too short', 'Paste the full recipe text including ingredients and steps.');
+          return;
+        }
+        const firstLine = trimmed.split('\n')[0].trim();
+        const title = firstLine.length > 0 && firstLine.length < 80 ? firstLine : 'Custom recipe';
+        useSessionStore.getState().setCustomRecipe({
+          recipe_id:  '',
+          title,
+          source_url: null,
+          raw_text:   trimmed,
+        });
+      }
 
-      if (error || !recipe) throw error ?? new Error('Failed to save recipe');
+      useSessionStore.getState().setSelectedVariant(null);
+      useSessionStore.getState().clearPrefetchedIngredients();
 
-      // Store custom recipe context in session store so cooking-session.tsx
-      // can inject it into the session_start payload
-      useSessionStore.getState().setCustomRecipe({
-        recipe_id: recipe.id,
-        title: title.trim(),
-        source_url: mode === 'url' ? url.trim() : null,
-        raw_text: mode === 'text' ? recipeText.trim() : null,
-      });
+      // BUG-214: dish-ingredients now shows "Your recipe is ready" for custom recipes
+      router.push('/(app)/dish-ingredients');
 
-      // Navigate to cooking session — session_start will include the recipe context
-      router.push('/(app)/cooking-session');
-
-    } catch (err: any) {
-      console.error('RecipeInput: save failed', err);
-      Alert.alert('Could not save recipe', err.message ?? 'Please try again.');
     } finally {
-      setSaving(false);
+      setLoading(false);
     }
-  }, [isValid, mode, url, recipeText, title, router]);
+  }, [input, mode, router]);
 
-  // ─── Render ───────────────────────────────────────────────────────────────
+  const canSubmit = input.trim().length > 0 && !loading;
 
   return (
     <KeyboardAvoidingView
-      style={styles.container}
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      style={[styles.root, { paddingTop: insets.top }]}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      <ScrollView
+        contentContainerStyle={styles.scroll}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        <TouchableOpacity style={styles.back} onPress={() => router.back()}>
+          <Text style={styles.backText}>← Back</Text>
+        </TouchableOpacity>
 
-        {/* Header */}
-        <View style={styles.header}>
-          <Text style={styles.title}>Your own recipe</Text>
-          <Text style={styles.subtitle}>
-            Paste a recipe URL or type it out. ChefAI will guide you through it step by step, watching as you cook.
-          </Text>
-        </View>
+        <Text style={styles.title}>Your own recipe</Text>
+        <Text style={styles.subtitle}>
+          Paste a YouTube link, any recipe site URL, or paste the recipe text directly.
+        </Text>
 
-        {/* Recipe title */}
-        <View style={styles.fieldGroup}>
-          <Text style={styles.fieldLabel}>Recipe name</Text>
-          <TextInput
-            style={styles.textInput}
-            value={title}
-            onChangeText={setTitle}
-            placeholder="e.g. Grandma's Butter Chicken"
-            placeholderTextColor="#444"
-            returnKeyType="next"
-            maxLength={80}
-          />
-        </View>
-
-        {/* Mode toggle */}
-        <View style={styles.modeToggle}>
+        <View style={styles.modeRow}>
           <TouchableOpacity
-            style={[styles.modeBtn, mode === 'text' && styles.modeBtnActive]}
-            onPress={() => setMode('text')}
-          >
-            <Text style={[styles.modeBtnText, mode === 'text' && styles.modeBtnTextActive]}>
-              Type / paste
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.modeBtn, mode === 'url' && styles.modeBtnActive]}
+            style={[styles.modeChip, mode === 'url' && styles.modeChipActive]}
             onPress={() => setMode('url')}
           >
-            <Text style={[styles.modeBtnText, mode === 'url' && styles.modeBtnTextActive]}>
-              From URL
-            </Text>
+            <Text style={[styles.modeChipText, mode === 'url' && styles.modeChipTextActive]}>URL</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.modeChip, mode === 'text' && styles.modeChipActive]}
+            onPress={() => setMode('text')}
+          >
+            <Text style={[styles.modeChipText, mode === 'text' && styles.modeChipTextActive]}>Paste text</Text>
           </TouchableOpacity>
         </View>
 
-        {/* Input area */}
-        {mode === 'url' ? (
-          <View style={styles.fieldGroup}>
-            <Text style={styles.fieldLabel}>Recipe URL</Text>
-            <TextInput
-              style={styles.textInput}
-              value={url}
-              onChangeText={setUrl}
-              placeholder="https://..."
-              placeholderTextColor="#444"
-              keyboardType="url"
-              autoCapitalize="none"
-              autoCorrect={false}
-              returnKeyType="done"
-            />
-            <Text style={styles.fieldHint}>
-              Works with most recipe sites. ChefAI will read the steps from the page.
-            </Text>
-          </View>
-        ) : (
-          <View style={styles.fieldGroup}>
-            <Text style={styles.fieldLabel}>Recipe text</Text>
-            <TextInput
-              style={[styles.textInput, styles.textArea]}
-              value={recipeText}
-              onChangeText={setRecipeText}
-              placeholder={'Paste your recipe here — ingredients, steps, anything.\n\nExample:\n1 cup basmati rice\n2 cups water\n\n1. Rinse the rice...\n2. Boil the water...'}
-              placeholderTextColor="#444"
-              multiline
-              numberOfLines={12}
-              textAlignVertical="top"
-              returnKeyType="default"
-            />
-            <Text style={styles.charCount}>{recipeText.length} characters</Text>
-          </View>
-        )}
-
-        {/* How it works */}
-        <View style={styles.infoBox}>
-          <Text style={styles.infoTitle}>How this works</Text>
-          <Text style={styles.infoText}>
-            When you start cooking, ChefAI reads your recipe and breaks it into steps. It then watches the food through your camera and guides you through each one — same as with any built-in dish.
-          </Text>
+        <View style={styles.inputContainer}>
+          <TextInput
+            ref={inputRef}
+            style={[styles.input, mode === 'text' && styles.inputMultiline]}
+            value={input}
+            onChangeText={handleChangeText}
+            placeholder={
+              mode === 'url'
+                ? 'https://www.example.com/recipe/...'
+                : 'Paste your recipe here — ingredients and steps...'
+            }
+            placeholderTextColor="#555"
+            multiline={mode === 'text'}
+            numberOfLines={mode === 'text' ? 10 : 1}
+            keyboardType={mode === 'url' ? 'url' : 'default'}
+            autoCapitalize="none"
+            autoCorrect={mode === 'text'}
+            autoFocus
+            returnKeyType={mode === 'url' ? 'go' : 'default'}
+            onSubmitEditing={mode === 'url' ? handleSubmit : undefined}
+          />
+          {input.length > 0 && (
+            <TouchableOpacity
+              style={styles.clearBtn}
+              onPress={() => { setInput(''); inputRef.current?.focus(); }}
+            >
+              <Text style={styles.clearBtnText}>✕</Text>
+            </TouchableOpacity>
+          )}
         </View>
 
-        {/* Warning for URL mode */}
-        {mode === 'url' && (
-          <View style={styles.warnBox}>
-            <Text style={styles.warnText}>
-              ChefAI will interpret the recipe steps — complex or ambiguous recipes may need some clarification during cooking.
+        <Text style={styles.hint}>
+          {mode === 'url'
+            ? 'Paste a YouTube link to import from video, or any recipe site URL — BBC Good Food, AllRecipes, Serious Eats, and more.'
+            : 'Include ingredient quantities and step-by-step instructions for best results.'
+          }
+        </Text>
+
+        {profile?.skill_level && (
+          <View style={styles.skillNote}>
+            <Text style={styles.skillNoteText}>
+              ChefAI will guide you at{' '}
+              <Text style={{ color: ORANGE }}>{profile.skill_level}</Text>
+              {' '}level. Change this in settings.
             </Text>
           </View>
         )}
 
-        {/* Action buttons */}
         <TouchableOpacity
-          style={[styles.startButton, !isValid() && styles.startButtonDisabled]}
-          onPress={handleStartCooking}
-          disabled={!isValid() || saving}
+          style={[styles.submitBtn, !canSubmit && styles.submitBtnDisabled]}
+          onPress={handleSubmit}
+          disabled={!canSubmit}
+          activeOpacity={0.85}
         >
-          {saving ? (
-            <ActivityIndicator size="small" color="#fff" />
-          ) : (
-            <Text style={styles.startButtonText}>Start cooking →</Text>
-          )}
+          <Text style={styles.submitBtnText}>
+            {loading ? 'Loading...' : 'Check ingredients →'}
+          </Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.cancelButton} onPress={() => router.back()}>
-          <Text style={styles.cancelText}>Cancel</Text>
-        </TouchableOpacity>
-
+        <Text style={styles.disclaimer}>
+          ChefAI will analyse your recipe and guide you through it step by step.
+        </Text>
       </ScrollView>
     </KeyboardAvoidingView>
   );
 }
 
-// ─── Styles ──────────────────────────────────────────────────────────────────
-
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#0f0f0f' },
-  content: { padding: 20, paddingBottom: 48 },
-
-  header: { paddingVertical: 24 },
-  title: { fontSize: 22, fontWeight: '700', color: '#fff', marginBottom: 8 },
-  subtitle: { fontSize: 14, color: '#888', lineHeight: 22 },
-
-  fieldGroup: { marginBottom: 20 },
-  fieldLabel: { fontSize: 12, fontWeight: '600', color: '#888', marginBottom: 8, textTransform: 'uppercase', letterSpacing: 0.5 },
-  textInput: {
-    backgroundColor: '#161616',
-    borderWidth: 1,
-    borderColor: '#222',
-    borderRadius: 10,
-    padding: 14,
-    color: '#fff',
-    fontSize: 14,
-    lineHeight: 20,
-  },
-  textArea: { minHeight: 200, lineHeight: 22 },
-  charCount: { fontSize: 11, color: '#444', marginTop: 6, textAlign: 'right' },
-  fieldHint: { fontSize: 12, color: '#555', marginTop: 8, lineHeight: 18 },
-
-  modeToggle: { flexDirection: 'row', gap: 8, marginBottom: 20, backgroundColor: '#161616', borderRadius: 10, padding: 4 },
-  modeBtn: { flex: 1, paddingVertical: 8, borderRadius: 8, alignItems: 'center' },
-  modeBtnActive: { backgroundColor: '#222' },
-  modeBtnText: { fontSize: 13, color: '#666', fontWeight: '500' },
-  modeBtnTextActive: { color: '#fff' },
-
-  infoBox: { backgroundColor: '#001a2d', borderWidth: 1, borderColor: '#0a3050', borderRadius: 10, padding: 14, marginBottom: 16 },
-  infoTitle: { fontSize: 12, fontWeight: '600', color: '#60a5fa', marginBottom: 6 },
-  infoText: { fontSize: 12, color: '#60a5fa', lineHeight: 18 },
-
-  warnBox: { backgroundColor: '#1a1200', borderWidth: 1, borderColor: '#3a2800', borderRadius: 10, padding: 14, marginBottom: 16 },
-  warnText: { fontSize: 12, color: '#fbbf24', lineHeight: 18 },
-
-  startButton: { backgroundColor: '#222', borderRadius: 12, paddingVertical: 16, alignItems: 'center', borderWidth: 1, borderColor: '#333', marginBottom: 12 },
-  startButtonDisabled: { opacity: 0.4 },
-  startButtonText: { color: '#fff', fontSize: 16, fontWeight: '600' },
-
-  cancelButton: { paddingVertical: 12, alignItems: 'center' },
-  cancelText: { color: '#555', fontSize: 14 },
+  root:   { flex: 1, backgroundColor: '#0a0a0a' },
+  scroll: { paddingHorizontal: 20, paddingBottom: 60 },
+  back:     { paddingTop: 12, paddingBottom: 8 },
+  backText: { color: '#666', fontSize: 14 },
+  title:    { fontSize: 26, fontWeight: '700', color: '#fff', marginTop: 8, letterSpacing: -0.5 },
+  subtitle: { fontSize: 14, color: '#666', marginTop: 6, lineHeight: 20 },
+  modeRow:  { flexDirection: 'row', gap: 8, marginTop: 24, marginBottom: 16 },
+  modeChip:           { paddingHorizontal: 18, paddingVertical: 8, borderRadius: 20, backgroundColor: '#181818', borderWidth: 1, borderColor: '#2a2a2a' },
+  modeChipActive:     { backgroundColor: ORANGE, borderColor: ORANGE },
+  modeChipText:       { color: '#888', fontSize: 13, fontWeight: '500' },
+  modeChipTextActive: { color: '#fff' },
+  inputContainer: { position: 'relative' },
+  input:          { backgroundColor: '#141414', borderRadius: 12, borderWidth: 1, borderColor: '#2a2a2a', color: '#fff', fontSize: 14, paddingHorizontal: 16, paddingVertical: 14, paddingRight: 40 },
+  inputMultiline: { minHeight: 180, textAlignVertical: 'top', paddingTop: 14 },
+  clearBtn:       { position: 'absolute', right: 12, top: 14, width: 22, height: 22, alignItems: 'center', justifyContent: 'center' },
+  clearBtnText:   { color: '#555', fontSize: 14 },
+  hint:           { color: '#444', fontSize: 12, marginTop: 10, lineHeight: 18 },
+  skillNote:      { marginTop: 20, backgroundColor: '#181818', borderRadius: 10, padding: 12, borderWidth: 1, borderColor: '#252525' },
+  skillNoteText:  { color: '#666', fontSize: 13, lineHeight: 18 },
+  submitBtn:         { backgroundColor: ORANGE, borderRadius: 28, paddingVertical: 16, alignItems: 'center', marginTop: 24 },
+  submitBtnDisabled: { backgroundColor: '#2a2a2a' },
+  submitBtnText:     { color: '#fff', fontSize: 16, fontWeight: '700' },
+  disclaimer:        { color: '#3a3a3a', fontSize: 12, marginTop: 20, lineHeight: 18, textAlign: 'center' },
 });

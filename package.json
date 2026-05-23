@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@expo/vector-icons": "~14.0.4",
+    "@picovoice/porcupine-react-native": "^3.0.2",
     "@react-native-async-storage/async-storage": "1.23.1",
     "@supabase/supabase-js": "^2.45.4",
     "expo": "~52.0.0",
@@ -23,13 +24,12 @@
     "expo-av": "~15.0.0",
     "expo-build-properties": "~0.13.0",
     "expo-constants": "~17.0.0",
-    "expo-dev-client": "~5.0.20",
     "expo-file-system": "~18.0.0",
     "expo-font": "~13.0.0",
     "expo-image-manipulator": "~13.0.0",
     "expo-linking": "~7.0.0",
     "expo-router": "~4.0.0",
-    "expo-secure-store": "~14.0.0",
+    "expo-secure-store": "~14.0.1",
     "expo-splash-screen": "~0.29.0",
     "expo-status-bar": "~2.0.0",
     "jpeg-js": "^0.4.4",
@@ -40,18 +40,23 @@
     "react-native-screens": "~4.4.0",
     "react-native-url-polyfill": "^2.0.0",
     "react-native-vision-camera": "4.6.1",
+    "react-native-web": "~0.19.13",
     "zustand": "^5.0.1"
   },
   "devDependencies": {
     "@babel/core": "^7.24.0",
+    "@opentelemetry/api": "*",
     "@types/react": "~18.3.12",
     "@typescript-eslint/eslint-plugin": "^7.18.0",
     "@typescript-eslint/parser": "^7.18.0",
+    "babel-plugin-module-resolver": "^5.0.2",
+    "dotenv": "^16.0.0",
     "eslint": "^8.57.0",
     "eslint-plugin-react": "^7.35.0",
     "eslint-plugin-react-hooks": "^4.6.2",
-    "jimp": "^1.6.1",
-    "typescript": "^5.3.3"
+    "typescript": "^5.3.3",
+    "@types/jpeg-js": "^0.3.7",
+    "expo-dev-client": "~5.0.20"
   },
   "private": true,
   "expo": {
@@ -59,7 +64,7 @@
       "exclude": [
         "react-native-vision-camera",
         "react-native-purchases",
-        "react-native-purchases-ui"
+        "@picovoice/porcupine-react-native"
       ]
     }
   }

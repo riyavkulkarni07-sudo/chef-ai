@@ -1,370 +1,642 @@
 // src/engine/FrameAnalyser.ts
-// Two-layer on-device vision analysis.
-// Layer 1 (on-device): luminance rate-of-change → fires pre-baked audio instantly
-// Layer 2 (API): full frame sent to Claude for precise guidance
 //
-// Bug fixes applied:
-//  - atob() replaced with Buffer.from() — atob() doesn't exist in React Native
-//    (previously silently caught and returned [] — all detection was dead)
-//  - Android snapshot path prefixed with file:// — vision camera omits scheme
-//    (previously manipulateAsync silently failed on Android)
-//  - ImageManipulator temp files deleted after extracting base64
-//    (previously accumulated ~900 file pairs per long session)
-//  - resetEntryWatch() method added — called by TimerEngine.clearAll()
-//    so FrameAnalyser polling rate returns to normal between steps
-//  - Multi-frame confirmation added for colour_change triggers:
-//    speakImmediate (Layer 1 audio) fires on frame 1 — instant user feedback.
-//    enqueue (API call) fires only on frame 2 consecutive — eliminates false
-//    positives from shadows, steam, phone tilt. motion stays at 1 frame.
+// Fixes applied:
+//  BUG-98:  CookingStateFusionEngine.tick() now receives frameData as 2nd arg.
+//  BUG-99:  sampleCentreRegion pads output to exact ANALYSIS_WIDTH×HEIGHT
+//           when source is smaller — no more out-of-bounds reads.
+//  BUG-100: LuminanceDetector returns 'dark_region' not 'darkening'
+//           ('darkening' was not in CookingSignal union).
+//  BUG-101: atob decode replaced with Buffer.from() for better RN performance.
+//  BUG-103: snapshotMutex prevents concurrent takeSnapshot() calls.
+//  ARCH-K:  resetDetectors() is called from resetForSession() which is exposed
+//           so cooking-session can reset one-shot detectors (ShimmerDetector,
+//           EdgeDetector) between sessions without re-creating the singleton.
+//  ARCH-O:  warmupComplete flag — after first successful frame decode, fires
+//           a one-time 'session_warmup' callback so cooking-session can show
+//           "I can see your pan — ready when you are".
 
-import * as ImageManipulator from 'expo-image-manipulator';
 import * as FileSystem from 'expo-file-system';
-import * as jpeg from 'jpeg-js';
-import { Platform } from 'react-native';
+import jpeg from 'jpeg-js';
+import { CookingStateFusionEngine } from './CookingStateFusionEngine';
+import type { CookingSignal } from './CookingStateFusionEngine';
 import type { Camera } from 'react-native-vision-camera';
-import { TriggerEngine } from './TriggerEngine';
-import type { TTSService } from '../services/tts';
-import type { PresenceDetector } from './PresenceDetector';
 
-const THUMB_W = 64, THUMB_H = 36;   // analysis thumbnail
-const API_W = 480, API_H = 270;     // frame sent to Anthropic
-const CROP_W = 0.6;                 // keep middle 60% horizontally
-const CROP_H = 0.6;                 // keep top 60% vertically
+export type { CookingSignal };
+
+// ─── Config ───────────────────────────────────────────────────────────────────
+
+const ANALYSIS_INTERVAL_MS = 900; // LATENCY-FIX: was 1500ms — halves detection window for fast events like smoke/oil
+const SNAPSHOT_QUALITY     = 50;
+const ANALYSIS_WIDTH       = 160;
+const ANALYSIS_HEIGHT      = 120;
+
+const CAMERA_SHAKE_FRACTION   = 0.50;
+const CAMERA_SHAKE_PIXEL_DIFF = 80;
+// BUG-FIX: raised from 3 → 6. At 3 ticks (4.5s), the "hold steady" banner
+// fires immediately during normal phone placement at session start. 6 ticks
+// (9s) gives enough grace for the user to position their phone without the
+// banner appearing during deliberate setup movement.
+const CAMERA_SHAKE_NOTIFY_TICKS = 6;
+
+// ─── Detector thresholds ──────────────────────────────────────────────────────
+
+// BUG-FIX: raised from 0.20 → 0.50. At 0.20, normal kitchen lighting (shadows,
+// dark worktops, unlit hob) would immediately trigger dark_region on the very
+// first decoded frame, causing visual_recovery at emergency priority before
+// the user has even touched the stove. 0.50 requires half the frame to be
+// genuinely dark — only fires in an actually unlit or smoke-obscured environment.
+const LUMINANCE_DARK_THRESHOLD  = 0.50;
+// Raised 0.35 → 0.55 proportionally so rapid_darkening also requires a
+// meaningful change, not just a slight scene exposure adjustment.
+const LUMINANCE_RAPID_THRESHOLD = 0.55;
+const MOTION_CHANGE_THRESHOLD   = 10;
+const MOTION_FRACTION_ACTIVE    = 0.06;
+const SHIMMER_VARIANCE          = 22;
+const BUBBLE_SMALL_DIFF_MIN     = 4;
+const BUBBLE_SMALL_DIFF_MAX     = 28;
+const BUBBLE_FRACTION           = 0.020;
+const EDGE_DELTA_THRESHOLD      = 40;
+const STEAM_SOFT_MOTION_MIN     = 3;
+const STEAM_SOFT_MOTION_MAX     = 18;
+const STEAM_FRACTION            = 0.012;
+
+// ─── Utility ──────────────────────────────────────────────────────────────────
+
+function luminance(r: number, g: number, b: number): number {
+  return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+// ─── Detectors ────────────────────────────────────────────────────────────────
+
+class LuminanceDetector {
+  private history: number[] = [];
+
+  // BUG-100: was returning 'darkening' which is not in CookingSignal.
+  // Now returns 'dark_region' which IS in the union and maps to 'risk' phase.
+  tick(pixels: Uint8ClampedArray, total: number): CookingSignal | null {
+    let dark = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      if (luminance(pixels[i], pixels[i + 1], pixels[i + 2]) < 35) dark++;
+    }
+    const fraction = dark / total;
+    this.history.push(fraction);
+    if (this.history.length > 4) this.history.shift();
+
+    if (this.history.length >= 2) {
+      const delta =
+        this.history[this.history.length - 1] -
+        this.history[this.history.length - 2];
+      if (delta > 0.10 && fraction > LUMINANCE_RAPID_THRESHOLD) {
+        return 'rapid_darkening';
+      }
+    }
+    // BUG-100 fix: 'dark_region' instead of 'darkening'
+    if (fraction > LUMINANCE_DARK_THRESHOLD) return 'dark_region';
+    return null;
+  }
+
+  reset(): void { this.history = []; }
+}
+
+class MotionDetector {
+  private prev: Uint8ClampedArray | null = null;
+  private wasActive = false;
+
+  tick(pixels: Uint8ClampedArray, total: number): CookingSignal | null {
+    if (!this.prev) { this.prev = pixels.slice(); return null; }
+
+    let changed = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const diff =
+        Math.abs(pixels[i]     - this.prev[i])     +
+        Math.abs(pixels[i + 1] - this.prev[i + 1]) +
+        Math.abs(pixels[i + 2] - this.prev[i + 2]);
+      if (diff > MOTION_CHANGE_THRESHOLD * 3) changed++;
+    }
+    this.prev = pixels.slice();
+
+    const active = changed / total > MOTION_FRACTION_ACTIVE;
+    if (active && !this.wasActive)  { this.wasActive = true;  return 'motion_started'; }
+    if (!active && this.wasActive)  { this.wasActive = false; return 'motion_stopped'; }
+    return null;
+  }
+
+  reset(): void { this.prev = null; this.wasActive = false; }
+}
+
+class ShimmerDetector {
+  private done = false;
+
+  tick(pixels: Uint8ClampedArray, width: number, height: number): CookingSignal | null {
+    if (this.done) return null;
+    const x0 = Math.floor(width * 0.375);
+    const x1 = Math.floor(width * 0.625);
+    const y0 = Math.floor(height * 0.375);
+    const y1 = Math.floor(height * 0.625);
+
+    const brightnesses: number[] = [];
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const i = (y * width + x) * 4;
+        brightnesses.push(luminance(pixels[i], pixels[i + 1], pixels[i + 2]));
+      }
+    }
+
+    if (brightnesses.length === 0) return null;
+    const mean = brightnesses.reduce((a, b) => a + b, 0) / brightnesses.length;
+    const variance =
+      brightnesses.reduce((a, b) => a + (b - mean) ** 2, 0) / brightnesses.length;
+
+    if (variance > SHIMMER_VARIANCE) { this.done = true; return 'oil_shimmer'; }
+    return null;
+  }
+
+  // ARCH-K: reset() makes done=false so shimmer can fire again in a new session
+  reset(): void { this.done = false; }
+}
+
+// Time-based decay: reset done after 60s so bubble resumption is caught
+const BUBBLE_DECAY_MS = 60_000;
+
+class BubbleDetector {
+  private done = false;
+  private lastFiredAt: number | null = null;
+
+  tick(pixels: Uint8ClampedArray, prev: Uint8ClampedArray | null, total: number): CookingSignal | null {
+    // Decay: if bubbling fired 60s+ ago and subsided, allow re-detection
+    if (this.done && this.lastFiredAt !== null && Date.now() - this.lastFiredAt >= BUBBLE_DECAY_MS) {
+      this.done = false;
+      this.lastFiredAt = null;
+    }
+    if (this.done || !prev) return null;
+
+    let small = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const diff =
+        (Math.abs(pixels[i]     - prev[i])     +
+         Math.abs(pixels[i + 1] - prev[i + 1]) +
+         Math.abs(pixels[i + 2] - prev[i + 2])) / 3;
+      if (diff > BUBBLE_SMALL_DIFF_MIN && diff < BUBBLE_SMALL_DIFF_MAX) small++;
+    }
+
+    if (small / total > BUBBLE_FRACTION) { this.done = true; this.lastFiredAt = Date.now(); return 'bubbling'; }
+    return null;
+  }
+
+  // resetOneShot: called on phase transition so bubbling can re-fire
+  resetOneShot(): void { this.done = false; this.lastFiredAt = null; }
+  reset(): void { this.done = false; this.lastFiredAt = null; }
+}
+
+// Time-based decay: reset done after 60s so crust re-development is caught
+const EDGE_DECAY_MS = 60_000;
+
+class EdgeDetector {
+  private prevMean: number | null = null;
+  private done = false;
+  private lastFiredAt: number | null = null;
+
+  tick(pixels: Uint8ClampedArray, width: number, height: number): CookingSignal | null {
+    if (this.done) return null;
+
+    const edge: number[] = [];
+    for (let x = 0; x < width; x++) {
+      const ti = (0 * width + x) * 4;
+      const bi = ((height - 1) * width + x) * 4;
+      edge.push(luminance(pixels[ti], pixels[ti + 1], pixels[ti + 2]));
+      edge.push(luminance(pixels[bi], pixels[bi + 1], pixels[bi + 2]));
+    }
+    for (let y = 0; y < height; y++) {
+      const li = (y * width) * 4;
+      const ri = (y * width + width - 1) * 4;
+      edge.push(luminance(pixels[li], pixels[li + 1], pixels[li + 2]));
+      edge.push(luminance(pixels[ri], pixels[ri + 1], pixels[ri + 2]));
+    }
+
+    if (edge.length === 0) return null;
+    const mean = edge.reduce((a, b) => a + b, 0) / edge.length;
+    if (this.prevMean !== null && this.prevMean - mean > EDGE_DELTA_THRESHOLD) {
+      this.done = true;
+      this.lastFiredAt = Date.now();
+      return 'edge_crust';
+    }
+    // Decay: reset if 60s passed (crust can deepen or re-form)
+    if (this.done && this.lastFiredAt !== null && Date.now() - this.lastFiredAt >= EDGE_DECAY_MS) {
+      this.done = false;
+      this.lastFiredAt = null;
+    }
+    this.prevMean = mean;
+    return null;
+  }
+
+  // ARCH-K: reset() makes done=false so edge crust can fire in a new session
+  resetOneShot(): void { this.done = false; this.lastFiredAt = null; }
+  reset(): void { this.prevMean = null; this.done = false; this.lastFiredAt = null; }
+}
+
+class SteamDetector {
+  private prevUpper: Uint8ClampedArray | null = null;
+  private done = false;
+
+  tick(pixels: Uint8ClampedArray, width: number, height: number): CookingSignal | null {
+    if (this.done) return null;
+
+    const upperEnd = Math.floor(height / 3);
+    const upper    = pixels.slice(0, upperEnd * width * 4);
+
+    if (!this.prevUpper) { this.prevUpper = upper.slice(); return null; }
+
+    const total = upperEnd * width;
+    if (total === 0) return null;
+
+    let soft = 0;
+    for (let i = 0; i < upper.length; i += 4) {
+      const diff =
+        (Math.abs(upper[i]     - this.prevUpper[i])     +
+         Math.abs(upper[i + 1] - this.prevUpper[i + 1]) +
+         Math.abs(upper[i + 2] - this.prevUpper[i + 2])) / 3;
+      if (diff > STEAM_SOFT_MOTION_MIN && diff < STEAM_SOFT_MOTION_MAX) soft++;
+    }
+    this.prevUpper = upper.slice();
+
+    if (soft / total > STEAM_FRACTION) { this.done = true; return 'steam_detected'; }
+    return null;
+  }
+
+  reset(): void { this.prevUpper = null; this.done = false; }
+}
+
+
+class HueShiftDetector {
+  // Detects browning / caramelisation / Maillard reaction by measuring the
+  // shift in the average red-to-green ratio across the centre of the frame.
+  // Warmer/browner food shifts the ratio upward over time. A sustained shift
+  // beyond the threshold fires 'colour_change' once per cooking session.
+  private history: number[] = [];
+  private done = false;
+
+  private avgRGRatio(pixels: Uint8ClampedArray, width: number, height: number): number {
+    // Sample the centre 50% of the frame only (top/bottom edges are background)
+    const rowStart = Math.floor(height * 0.25);
+    const rowEnd   = Math.floor(height * 0.75);
+    let total = 0;
+    let ratio = 0;
+    for (let y = rowStart; y < rowEnd; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 4;
+        const r = pixels[i], g = pixels[i + 1];
+        const denom = r + g;
+        if (denom > 30) { ratio += r / denom; total++; }
+      }
+    }
+    return total > 0 ? ratio / total : 0.5;
+  }
+
+  tick(pixels: Uint8ClampedArray, width: number, height: number): CookingSignal | null {
+    if (this.done) return null;
+    const ratio = this.avgRGRatio(pixels, width, height);
+    this.history.push(ratio);
+    // Need at least 10 samples (≈10 seconds at 1fps) before judging
+    if (this.history.length < 10) return null;
+    // Keep only the last 30 samples
+    if (this.history.length > 30) this.history.shift();
+    const first5 = this.history.slice(0, 5).reduce((a, b) => a + b, 0) / 5;
+    const last5  = this.history.slice(-5).reduce((a, b) => a + b, 0) / 5;
+    // A shift of >0.04 in red-dominance indicates meaningful browning
+    if (last5 - first5 > 0.04) {
+      this.done = true;
+      return 'colour_change';
+    }
+    return null;
+  }
+
+  reset(): void { this.history = []; this.done = false; }
+}
+
+// ─── FrameAnalyser ────────────────────────────────────────────────────────────
 
 export class FrameAnalyser {
-  private lastFrameData: number[] | null = null;
-  private isSettling = false;
-  private luminanceHistory: number[] = [];
-  private readonly HISTORY_SIZE = 5;
-  private hasWarnedThisStep = false;
-  private pollingInterval = 3000;
-  // Multi-frame confirmation counters.
-  // speakImmediate fires on frame 1 (instant audio).
-  // enqueue fires on frame 2+ (prevents false-positive AI calls).
-  private trendConsecutiveCount = 0;
-  private lastConfirmedTrend = 'stable';
-  private entryWatchMode = false;
-  private analyseInterval: ReturnType<typeof setInterval> | null = null;
-  private camera: Camera | null = null;
-  private ttsService: TTSService | null = null;
-  private triggerEngine: TriggerEngine | null = null;
-  private presenceDetector: PresenceDetector | null = null;
+  private static instance: FrameAnalyser | null = null;
 
-  init(
-    camera: Camera,
-    tts: TTSService,
-    trigger: TriggerEngine,
-    presence?: PresenceDetector
-  ): void {
-    this.camera = camera;
-    this.ttsService = tts;
-    this.triggerEngine = trigger;
-    this.presenceDetector = presence ?? null;
-    this.startPolling();
+  private cameraRef: React.RefObject<Camera> | null = null;
+  private intervalId: ReturnType<typeof setInterval> | null = null;
+  private active = false;
+
+  private lum   = new LuminanceDetector();
+  private mot   = new MotionDetector();
+  private shim  = new ShimmerDetector();
+  private bub   = new BubbleDetector();
+  private edge  = new EdgeDetector();
+  private steam = new SteamDetector();
+  private hue   = new HueShiftDetector();
+
+  private prevPixels: Uint8ClampedArray | null = null;
+  private entryWatchMode = false;
+
+  private consecutiveShakeTicks = 0;
+  private isShaking              = false;
+  private onUnstable: (() => void) | null = null;
+  private onStable:   (() => void) | null = null;
+
+  // BUG-103: mutex prevents concurrent takeSnapshot() calls
+  private snapshotInProgress = false;
+
+  // ARCH-O: fires once when the first valid frame is decoded
+  private warmupComplete = false;
+  private onWarmup: (() => void) | null = null;
+
+  // BUG-104: motion callback — wired to PresenceDetector in cooking-session
+  private onMotion: (() => void) | null = null;
+
+  private constructor() {}
+
+  static getInstance(): FrameAnalyser {
+    if (!FrameAnalyser.instance) FrameAnalyser.instance = new FrameAnalyser();
+    return FrameAnalyser.instance;
+  }
+
+  // ── Public API ─────────────────────────────────────────────────────────────
+
+  setVideoRef(ref: React.RefObject<any>): void {
+    this.cameraRef = ref as React.RefObject<Camera>;
+  }
+
+  setStabilityCallbacks(onUnstable: () => void, onStable: () => void): void {
+    this.onUnstable = onUnstable;
+    this.onStable   = onStable;
+  }
+
+  // ARCH-O: cooking-session wires this to show "I can see your pan" message
+  setWarmupCallback(fn: () => void): void {
+    this.onWarmup = fn;
+  }
+
+  // BUG-104: cooking-session wires this to PresenceDetector.onFrameMotion()
+  // so that cooking motion keeps the user 'active' without voice commands
+  setMotionCallback(fn: () => void): void {
+    this.onMotion = fn;
+  }
+
+  start(): void {
+    if (this.active) return;
+    this.active = true;
+    this.resetDetectors();
+    this.intervalId = setInterval(() => {
+      this.analyseFrame().catch(err =>
+        console.warn('[FrameAnalyser] tick error:', err)
+      );
+    }, ANALYSIS_INTERVAL_MS);
+    console.log('[FrameAnalyser] started');
   }
 
   stop(): void {
-    if (this.analyseInterval) clearInterval(this.analyseInterval);
-    this.analyseInterval = null;
-    this.reset();
+    this.active = false;
+    if (this.intervalId) {
+      clearInterval(this.intervalId);
+      this.intervalId = null;
+    }
+    // BUG-92 support: clear ref so stale camera ref can't fire after stop
+    this.snapshotInProgress = false;
+    console.log('[FrameAnalyser] stopped');
   }
 
-  reset(): void {
-    this.lastFrameData = null;
-    this.luminanceHistory = [];
-    this.hasWarnedThisStep = false;
-    this.isSettling = false;
-    this.trendConsecutiveCount = 0;
-    this.lastConfirmedTrend = 'stable';
-  }
-
-  resetStepWarning(): void {
-    this.hasWarnedThisStep = false;
-    // Reset confirmation counter between steps — trend from previous step
-    // must not carry over and trigger immediately on the next step.
-    this.trendConsecutiveCount = 0;
-    this.lastConfirmedTrend = 'stable';
-  }
-
-  // Called by TimerEngine.clearAll() so polling rate returns to normal
-  resetEntryWatch(): void {
-    this.entryWatchMode = false;
-    this.pollingInterval = 3000;
-    this.startPolling();
+  // ARCH-K: called at the start of each cooking session so one-shot detectors
+  // (ShimmerDetector.done, EdgeDetector.done) reset and can fire again.
+  // Also resets the warmup flag so the warmup message fires for the new session.
+  resetForSession(): void {
+    this.resetDetectors();
+    this.warmupComplete = false;
+    CookingStateFusionEngine.getInstance().resetForSession();
   }
 
   setEntryWatchMode(active: boolean): void {
     this.entryWatchMode = active;
-    this.pollingInterval = active ? 2000 : 3000;
-    this.startPolling();
   }
+
+  resetEntryWatch(): void {
+    this.entryWatchMode = false;
+  }
+
+  // ── Frame capture ──────────────────────────────────────────────────────────
 
   async captureFrame(): Promise<string | null> {
-    if (!this.camera) return null;
+    // BUG-103: if analysis is in progress, skip concurrent capture
+    if (this.snapshotInProgress) return null;
+    return this.takeSnapshotBase64(SNAPSHOT_QUALITY);
+  }
+
+  async captureIngredientFrame(): Promise<string | null> {
+    if (this.snapshotInProgress) return null;
+    return this.takeSnapshotBase64(SNAPSHOT_QUALITY); // LATENCY-FIX: was 80 — GPT detail:low resamples anyway
+  }
+
+  private async takeSnapshotBase64(quality: number): Promise<string | null> {
+    const camera = this.cameraRef?.current;
+    if (!camera) return null;
+
     try {
-      const snap = await (this.camera as any).takeSnapshot({
-        quality: 60,
+      this.snapshotInProgress = true;
+      const snapshot = await (camera as any).takeSnapshot({
+        quality,
         skipMetadata: true,
       });
-      const p = await this.processFrame(snap);
-      return this.calculateSharpness(p.pixels, THUMB_W) < 50 ? null : p.base64;
-    } catch {
+
+      const uri = snapshot.path.startsWith('file://')
+        ? snapshot.path
+        : `file://${snapshot.path}`;
+
+      const base64 = await FileSystem.readAsStringAsync(uri, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+
+      // LATENCY-FIX: delete after returning — fire-and-forget is fine here
+      // but explicit catch prevents unhandled rejection noise
+      void FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+      return base64;
+    } catch (err) {
+      console.warn('[FrameAnalyser] capture failed:', err);
       return null;
+    } finally {
+      this.snapshotInProgress = false;
     }
   }
 
-  // ── Private ────────────────────────────────────────────────────────────────
+  // ── Analysis tick ──────────────────────────────────────────────────────────
 
-  private startPolling(): void {
-    if (this.analyseInterval) clearInterval(this.analyseInterval);
-    this.analyseInterval = setInterval(
-      () => this.analyse(),
-      this.pollingInterval
-    );
-  }
+  private async analyseFrame(): Promise<void> {
+    if (!this.active) return;
+    // BUG-103: skip tick if a capture is already in progress
+    if (this.snapshotInProgress) return;
 
-  private adjustPollingRate(trend: string): void {
-    const next =
-      trend === 'stable'   ? 3000 :
-      trend === 'darkening'? 2000 : 1000;
-    if (next !== this.pollingInterval) {
-      this.pollingInterval = next;
-      this.startPolling();
-    }
-  }
+    const base64 = await this.captureFrame();
+    if (!base64) return;
 
-  private calculateRateOfChange(): { trend: string; rate: number } {
-    if (this.luminanceHistory.length < 3) return { trend: 'stable', rate: 0 };
-    const r = this.luminanceHistory.slice(-3);
-    const rate = (r[0] - r[2]) / 2;
-    if (rate < 2)  return { trend: 'stable',         rate };
-    if (rate < 5)  return { trend: 'darkening',       rate };
-    if (rate < 10) return { trend: 'darkening_fast',  rate };
-    return               { trend: 'critical',          rate };
-  }
-
-  private async analyse(): Promise<void> {
-    if (this.isSettling || !this.camera) return;
-
-    let snapshot: any;
+    // BUG-101: Buffer.from() is faster than atob() for large JPEG files in RN.
+    // atob() processes character by character synchronously — at 1-2MB that's
+    // 1M+ iterations blocking the JS thread. Buffer.from uses native decode.
+    let bytes: Uint8Array;
     try {
-      snapshot = await (this.camera as any).takeSnapshot({
-        quality: 60,
-        skipMetadata: true,
-      });
-    } catch { return; }
-
-    let processed: { pixels: number[]; base64: string };
-    try {
-      processed = await this.processFrame(snapshot);
-    } catch { return; }
-
-    if (this.calculateSharpness(processed.pixels, THUMB_W) < 100) return;
-    if (!this.lastFrameData) {
-      this.lastFrameData = processed.pixels;
-      return;
-    }
-
-    const diff = this.pixelDiff(processed.pixels, this.lastFrameData);
-
-    // Inform PresenceDetector of motion BEFORE settling cooldown check —
-    // even large diffs (camera bumped) register user presence
-    this.presenceDetector?.onFrameMotion(diff);
-
-    if (diff > 60) {
-      this.startSettlingCooldown();
-      return;
-    }
-
-    const avg =
-      processed.pixels.reduce((a, b) => a + b, 0) / processed.pixels.length;
-    this.luminanceHistory.push(avg);
-    if (this.luminanceHistory.length > this.HISTORY_SIZE) {
-      this.luminanceHistory.shift();
-    }
-
-    const { trend } = this.calculateRateOfChange();
-    this.adjustPollingRate(trend);
-    this.lastFrameData = processed.pixels;
-
-    // ── Multi-frame confirmation ─────────────────────────────────────────────
-    // Track how many consecutive frames show the same concerning trend.
-    // This eliminates false positives from shadows, steam bursts, phone tilt.
-    //
-    // Layer 1 (speakImmediate): fires on frame 1 — instant pre-baked audio.
-    // Layer 2 (enqueue → API):  fires on frame 2 — confirmed before paying API cost.
-    //
-    // critical and darkening_fast use the same 2-frame rule.
-    // motion stays at 1 frame — it's informational and cheap.
-
-    const isConcerningTrend =
-      trend === 'darkening_fast' ||
-      trend === 'critical'       ||
-      trend === 'darkening';
-
-    if (isConcerningTrend && trend === this.lastConfirmedTrend) {
-      this.trendConsecutiveCount++;
-    } else if (isConcerningTrend) {
-      // New concerning trend — start count at 1
-      this.trendConsecutiveCount = 1;
-      this.lastConfirmedTrend = trend;
-
-      // Frame 1: Layer 1 audio fires immediately — zero AI cost, zero latency.
-      // Gives the user instant feedback while we wait for frame 2 confirmation.
-      if (trend === 'darkening_fast' && !this.hasWarnedThisStep) {
-        this.ttsService?.speakImmediate('Keep an eye on those.');
-      } else if (trend === 'critical') {
-        this.ttsService?.speakImmediate('Stir now — heat down.');
-      }
-    } else {
-      // Trend broke — reset. A single stable frame clears the counter.
-      this.trendConsecutiveCount = 0;
-      this.lastConfirmedTrend = 'stable';
-    }
-
-    // Frame 2+: enqueue the AI call only after consecutive confirmation.
-    if (isConcerningTrend && this.trendConsecutiveCount >= 2) {
-      if ((trend === 'darkening_fast') && !this.hasWarnedThisStep) {
-        this.hasWarnedThisStep = true;
-        this.triggerEngine?.enqueue({
-          type: 'colour_change',
-          frame: processed.base64,
-          priority: 'camera',
-          urgency: 'high',
-        });
-      } else if (trend === 'critical') {
-        // Reset count after firing so it can re-trigger if food keeps burning
-        this.trendConsecutiveCount = 0;
-        this.triggerEngine?.enqueue({
-          type: 'colour_change',
-          frame: processed.base64,
-          priority: 'emergency',
-        });
-      } else if (trend === 'darkening' && !this.hasWarnedThisStep) {
-        this.triggerEngine?.enqueue({
-          type: 'colour_change',
-          frame: processed.base64,
-          priority: 'camera',
-        });
-      }
-      return;
-    }
-
-    // Colour change trends handled above — skip to motion check
-    if (isConcerningTrend) return;
-
-    if (diff > 18) {
-      this.triggerEngine?.enqueue({
-        type: 'motion',
-        frame: processed.base64,
-        priority: 'camera',
-      });
-    } else if (trend === 'darkening') {
-      this.triggerEngine?.enqueue({
-        type: 'colour_change',
-        frame: processed.base64,
-        priority: 'camera',
-      });
-    }
-  }
-
-  // ── processFrame ──────────────────────────────────────────────────────────
-  // Crops + resizes snapshot to two sizes: API frame and luminance thumbnail.
-  // Deletes temp files immediately after extracting base64.
-
-  private async processFrame(snapshot: any): Promise<{
-    pixels: number[];
-    base64: string;
-  }> {
-    const rawPath: string = snapshot.path;
-
-    // Android: vision camera returns absolute path without file:// scheme.
-    // expo-image-manipulator requires a URI with scheme on Android.
-    const path =
-      Platform.OS === 'android' && !rawPath.startsWith('file://')
-        ? 'file://' + rawPath
-        : rawPath;
-
-    const fw: number = snapshot.width;
-    const fh: number = snapshot.height;
-    const cropW = Math.floor(fw * CROP_W);
-    const cropH = Math.floor(fh * CROP_H);
-    const cropX = Math.floor((fw - cropW) / 2);
-
-    const crop = [{
-      crop: { originX: cropX, originY: 0, width: cropW, height: cropH },
-    }];
-
-    const [apiResult, thumbResult] = await Promise.all([
-      ImageManipulator.manipulateAsync(
-        path,
-        [...crop, { resize: { width: API_W, height: API_H } }],
-        { compress: 0.6, format: ImageManipulator.SaveFormat.JPEG, base64: true }
-      ),
-      ImageManipulator.manipulateAsync(
-        path,
-        [...crop, { resize: { width: THUMB_W, height: THUMB_H } }],
-        { compress: 0.8, format: ImageManipulator.SaveFormat.JPEG, base64: true }
-      ),
-    ]);
-
-    // Delete temp files immediately — prevents accumulation over long sessions
-    FileSystem.deleteAsync(apiResult.uri,   { idempotent: true }).catch(() => {});
-    FileSystem.deleteAsync(thumbResult.uri, { idempotent: true }).catch(() => {});
-
-    return {
-      pixels: this.decodeJpegToLuminance(thumbResult.base64 ?? ''),
-      base64: apiResult.base64 ?? '',
-    };
-  }
-
-  // ── decodeJpegToLuminance ─────────────────────────────────────────────────
-  // Converts base64 JPEG → flat BT.601 luminance array for on-device analysis.
-  // Uses Buffer.from — NOT atob() which doesn't exist in React Native.
-
-  private decodeJpegToLuminance(b64: string): number[] {
-    if (!b64) return [];
-    try {
-      const bytes = Buffer.from(b64, 'base64');
-      const { data } = jpeg.decode(bytes, {
-        useTArray: true,
-        formatAsRGBA: true,
-      });
-      const lum: number[] = [];
-      for (let i = 0; i < data.length; i += 4) {
-        lum.push(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
-      }
-      return lum;
+      const buf = Buffer.from(base64, 'base64');
+      bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     } catch {
-      return [];
+      // Fallback for environments without Buffer (web)
+      const binaryStr = atob(base64);
+      bytes = new Uint8Array(binaryStr.length);
+      for (let i = 0; i < binaryStr.length; i++) {
+        bytes[i] = binaryStr.charCodeAt(i);
+      }
     }
-  }
 
-  private calculateSharpness(pixels: number[], w: number): number {
-    if (pixels.length < w * 3) return 0;
-    let sum = 0, sumSq = 0, n = 0;
-    for (let i = 1; i < pixels.length - 1; i++) {
-      const l = Math.abs(pixels[i - 1] - 2 * pixels[i] + pixels[i + 1]);
-      sum += l; sumSq += l * l; n++;
+    let decoded: { width: number; height: number; data: Buffer };
+    try {
+      decoded = jpeg.decode(bytes, { useTArray: true, formatAsRGBA: true });
+    } catch (decodeErr) {
+      console.warn('[FrameAnalyser] jpeg decode failed:', decodeErr);
+      return;
     }
-    const m = sum / n;
-    return sumSq / n - m * m;
+
+    const pixels = this.sampleCentreRegion(
+      decoded.data as unknown as Uint8ClampedArray,
+      decoded.width,
+      decoded.height,
+    );
+
+    // ARCH-O: first successful decode fires the warmup callback
+    if (!this.warmupComplete) {
+      this.warmupComplete = true;
+      this.onWarmup?.();
+      console.log('[FrameAnalyser] warmup complete — first frame decoded');
+    }
+
+    const width  = ANALYSIS_WIDTH;
+    const height = ANALYSIS_HEIGHT;
+    const total  = width * height;
+
+    // ── Camera shake guard ─────────────────────────────────────────────────
+    if (this.prevPixels) {
+      let majorChanges = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const totalDiff =
+          Math.abs(pixels[i]     - this.prevPixels[i])     +
+          Math.abs(pixels[i + 1] - this.prevPixels[i + 1]) +
+          Math.abs(pixels[i + 2] - this.prevPixels[i + 2]);
+        if (totalDiff > CAMERA_SHAKE_PIXEL_DIFF) majorChanges++;
+      }
+
+      if (majorChanges / total > CAMERA_SHAKE_FRACTION) {
+        this.prevPixels = pixels;
+        this.consecutiveShakeTicks++;
+
+        if (!this.isShaking && this.consecutiveShakeTicks >= CAMERA_SHAKE_NOTIFY_TICKS) {
+          this.isShaking = true;
+          this.onUnstable?.();
+          console.log('[FrameAnalyser] camera shake detected');
+        }
+        return;
+      }
+    }
+
+    if (this.isShaking) {
+      this.isShaking = false;
+      this.consecutiveShakeTicks = 0;
+      this.onStable?.();
+      console.log('[FrameAnalyser] camera stable');
+    } else {
+      this.consecutiveShakeTicks = 0;
+    }
+
+    // ── Run detectors ──────────────────────────────────────────────────────
+    const tickSignals = new Set<CookingSignal>();
+
+    const lumSignal   = this.lum.tick(pixels, total);
+    const motSignal   = this.mot.tick(pixels, total);
+    const hueSignal   = this.hue.tick(pixels, ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
+    const shimSignal  = this.shim.tick(pixels, width, height);
+    const bubSignal   = this.bub.tick(pixels, this.prevPixels, total);
+    const edgeSignal  = this.edge.tick(pixels, width, height);
+    const steamSignal = this.steam.tick(pixels, width, height);
+
+    if (lumSignal)   tickSignals.add(lumSignal);
+    if (motSignal)   tickSignals.add(motSignal);
+    if (shimSignal)  tickSignals.add(shimSignal);
+    if (bubSignal)   tickSignals.add(bubSignal);
+    if (edgeSignal)  tickSignals.add(edgeSignal);
+    if (steamSignal) tickSignals.add(steamSignal);
+    if (hueSignal)   tickSignals.add(hueSignal);
+
+    // BUG-104: fire motion callback so PresenceDetector knows user is at the stove
+    if (motSignal === 'motion_started' || motSignal === 'motion_stopped') {
+      this.onMotion?.();
+    }
+
+    this.prevPixels = pixels;
+
+    // BUG-98: pass frameData directly to tick() so it's atomically bundled
+    // with the signals. setLastFrame() + tick() was a race condition.
+    const frameData = tickSignals.size > 0 ? base64 : null;
+    CookingStateFusionEngine.getInstance().tick(tickSignals, frameData ?? undefined);
   }
 
-  private pixelDiff(a: number[], b: number[]): number {
-    if (!a.length || !b.length || a.length !== b.length) return 0;
-    let t = 0;
-    for (let i = 0; i < a.length; i++) t += Math.abs(a[i] - b[i]);
-    return t / a.length;
+  // ── Centre region sampling ─────────────────────────────────────────────────
+
+  private sampleCentreRegion(
+    data: Uint8ClampedArray,
+    srcWidth: number,
+    srcHeight: number,
+  ): Uint8ClampedArray {
+    const outWidth  = ANALYSIS_WIDTH;
+    const outHeight = ANALYSIS_HEIGHT;
+    const out       = new Uint8ClampedArray(outWidth * outHeight * 4);
+
+    // BUG-99: if source is smaller than target, pad with zeros rather than
+    // returning the raw data with mismatched length.
+    // All downstream detectors assume exactly ANALYSIS_WIDTH × HEIGHT × 4 bytes.
+    if (srcWidth <= outWidth && srcHeight <= outHeight) {
+      // Copy source into top-left of output, rest stays zero (black)
+      for (let y = 0; y < srcHeight; y++) {
+        for (let x = 0; x < srcWidth; x++) {
+          const srcIdx = (y * srcWidth + x) * 4;
+          const dstIdx = (y * outWidth  + x) * 4;
+          out[dstIdx]     = data[srcIdx];
+          out[dstIdx + 1] = data[srcIdx + 1];
+          out[dstIdx + 2] = data[srcIdx + 2];
+          out[dstIdx + 3] = data[srcIdx + 3];
+        }
+      }
+      return out;
+    }
+
+    const startX = Math.floor((srcWidth  - outWidth)  / 2);
+    const startY = Math.floor((srcHeight - outHeight) / 2);
+
+    for (let y = 0; y < outHeight; y++) {
+      for (let x = 0; x < outWidth; x++) {
+        const srcIdx = ((startY + y) * srcWidth + (startX + x)) * 4;
+        const dstIdx = (y * outWidth + x) * 4;
+        out[dstIdx]     = data[srcIdx];
+        out[dstIdx + 1] = data[srcIdx + 1];
+        out[dstIdx + 2] = data[srcIdx + 2];
+        out[dstIdx + 3] = data[srcIdx + 3];
+      }
+    }
+
+    return out;
   }
 
-  // Single timeout only — previous version had a redundant second timeout
-  private startSettlingCooldown(): void {
-    this.isSettling = true;
-    this.luminanceHistory = [];
-    setTimeout(() => {
-      this.isSettling = false;
-      this.lastFrameData = null;
-    }, 2000);
+  // ── Reset ──────────────────────────────────────────────────────────────────
+
+  private resetDetectors(): void {
+    this.lum.reset();
+    this.mot.reset();
+    this.shim.reset();  // ARCH-K: done=false, can fire in next session
+    this.bub.reset();
+    this.edge.reset();  // ARCH-K: done=false, can fire in next session
+    this.steam.reset();
+    this.hue.reset();
+    this.prevPixels            = null;
+    this.entryWatchMode        = false;
+    this.consecutiveShakeTicks = 0;
+    this.isShaking             = false;
+    this.snapshotInProgress    = false;
   }
 }

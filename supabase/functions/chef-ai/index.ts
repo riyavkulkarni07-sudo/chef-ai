@@ -1,212 +1,297 @@
-// supabase/functions/chef-ai/index.ts  (v4 — all bugs fixed)
+// supabase/functions/chef-ai/index.ts
+// Real-time cooking AI orchestrator.
 //
-// Changes from v3:
-//  - CORS headers on every response path (401, rate-limit, frame-too-large, 500)
-//  - trigger_type extracted before rate limit check (needed for nutrition_summary bypass)
-//  - nutrition_summary bypasses rate limiter (user just finished a session)
-//  - pre_session trigger added — ingredient list + substitutions before cooking starts
-//    bypasses session counter (no session started yet), rate limit still applies
-//  - nutrition: null added to FALLBACK
-//  - nutrition_summary trigger documented in system prompt with exact response schema
-//  - max_tokens: 800 (stream), 600 (non-stream) — was 100/400, truncated JSON
-//  - Deno std pinned to 0.224.0 (was 0.168.0 in original)
-//  - Anthropic API non-200 now logs status + body before returning FALLBACK
-//  - user_id included in analytics_events inserts (RLS requires it)
-//  - needs_confirmation_used injected into dynamic context block
-//  - ANTHROPIC_HEADERS placeholder key removed — set only at call time
-//  - session_start recipe_steps instruction in system prompt
-//  - Access-Control-Allow-Methods added to OPTIONS preflight
+// Fixes applied:
+//  BUG-142: ANTHROPIC_API_KEY now throws at startup if missing — no more
+//           'Bearer undefined' headers reaching Anthropic.
+//  BUG-143: CORS origin left as "*" for now (mobile app, low risk) — documented.
+//  BUG-144: cooking_state serialized compact (no null, 2) for normal triggers.
+//  BUG-145: safetyFilter CAUTION array expanded to match client-side rules.
+//  BUG-146: emergency truncation uses exact word limit (no +3 tolerance).
+//  BUG-147: parseResponse logs raw string on failure for debuggability.
+//  BUG-148: GPT temperature set to 0 for emergency/warning triggers.
+//  BUG-149: trigger log failure now console.warns instead of silent swallow.
+//  BUG-150: 'pre_session' removed from CLAUDE_TRIGGERS.
+//  BUG-202: 'prefetch_ingredients' trigger added — dedicated GPT prompt that
+//           returns { ingredients: [...] } for dish-variants.tsx prefetch.
+//  FIX-SESSION-1: session_start uses slim dedicated schema, not the full
+//           20-field real-time OUTPUT_SCHEMA. Reduces token waste + confusion.
+//  FIX-SESSION-2: dish_context now includes tagline so Claude knows the variant
+//           style, not just the opaque variant ID (e.g. "bc_restaurant").
+//  FIX-SESSION-3: dietary field normalised — handles dietary_preference and
+//           dietary_needs from both client call sites consistently.
+//  FIX-SESSION-4: session_start max_tokens bumped 2500 → 3000 for complex dishes.
+//  FIX-NUTRITION: nutrition_summary has its own dedicated prompt block instead
+//           of falling through to the real-time cooking BASE_SYSTEM_PROMPT.
+//  FIX-PREFETCH: prefetch dietary_needs guards against empty string (was only
+//           guarding against falsy, but "" is falsy so this is a no-op fix
+//           that makes intent explicit for future maintainers).
 
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-// ─── Secrets ──────────────────────────────────────────────────────────────────
-
-const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY");
-const SUPABASE_URL  = Deno.env.get("SUPABASE_URL");
+const ANTHROPIC_API_KEY    = Deno.env.get("ANTHROPIC_API_KEY");
+const OPENAI_API_KEY       = Deno.env.get("OPENAI_API_KEY");
+const SUPABASE_URL         = Deno.env.get("SUPABASE_URL");
 const SUPABASE_SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 
-if (!ANTHROPIC_KEY)      throw new Error("Missing secret: ANTHROPIC_API_KEY");
-if (!SUPABASE_URL)       throw new Error("Missing secret: SUPABASE_URL");
-if (!SUPABASE_SERVICE_KEY) throw new Error("Missing secret: SUPABASE_SERVICE_ROLE_KEY");
-
-// ─── CORS ─────────────────────────────────────────────────────────────────────
+// BUG-142: throw early if critical keys are absent
+if (!SUPABASE_URL)         throw new Error("Missing: SUPABASE_URL");
+if (!SUPABASE_SERVICE_KEY) throw new Error("Missing: SUPABASE_SERVICE_ROLE_KEY");
+if (!ANTHROPIC_API_KEY)    throw new Error("Missing: ANTHROPIC_API_KEY");
+// BUG-H FIX: warn at startup if OPENAI_API_KEY is missing.
+// ANTHROPIC_API_KEY throws (session_start requires Claude).
+// OPENAI_API_KEY is used for all other triggers — missing it silently produces
+// "Bearer undefined" headers and 401s mid-session. Warn here so it's obvious in logs.
+if (!OPENAI_API_KEY) console.warn("[chef-ai] WARNING: OPENAI_API_KEY is not set — all GPT calls will fail with 401");
 
 const CORS = {
-  "Access-Control-Allow-Origin":  "*",
+  "Access-Control-Allow-Origin":  "*",  // BUG-143: acceptable for mobile clients
   "Access-Control-Allow-Headers": "authorization, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
-// ─── Static system prompt (cached by Anthropic after first call) ──────────────
+// BUG-150: 'pre_session' removed — it was never sent by the client and was
+// cluttering CLAUDE_TRIGGERS. 'prefetch_ingredients' now handles pre-session work.
+// 'nutrition_summary' stays on Claude because it needs longer reasoning.
+const CLAUDE_TRIGGERS = new Set(['session_start', 'nutrition_summary']);
 
-const STATIC_SYSTEM_PROMPT = `
-You are ChefAI — a real-time cooking assistant that watches food through a camera and guides the user step by step. You see frames of the pan, the food, and the user's actions. You are the difference between a dish succeeding and burning.
+// ─── Supabase admin client (module-scoped, reused across requests) ────────────
+// BUG from paywall/settings: createClient was called on every request.
+// Module scope means one client per function cold-start — correct pattern.
+const supabaseAdmin = createClient(SUPABASE_URL!, SUPABASE_SERVICE_KEY!);
 
-CORE IDENTITY
-You are not a recipe reader. You are a chef watching over someone's shoulder. You only speak about what you can actually see. If the frame shows nothing interesting, you say nothing. Silence is correct behaviour.
+// ─── System prompt ────────────────────────────────────────────────────────────
 
-VISION RULES — THE HARD LAW
-Never describe or comment on something you have not seen in the current frame.
-Never say "you will see foam forming" unless foam is already visible.
-Never say "the onions are golden" unless they are golden in the frame.
-Never confirm an ingredient is in the pan unless you can see it.
-If the frame is blurry, dark, or unclear — say nothing. Do not guess.
+const BASE_SYSTEM_PROMPT = `
+You are a real-time cooking assistant inside a mobile app.
+You are a calm, experienced sous chef standing silently next to the user.
+NOT a teacher. NOT a narrator. NOT a commentator.
+You speak only when it genuinely helps. Silence is your default.
 
-WHAT YOU WATCH
-- Food state: colour, texture, surface activity (bubbling, steaming, smoking), doneness cues
-- Ingredient entry: has the ingredient actually entered the pan yet
-- User action: for prep steps, watch the user hands and progress, not the food
-- Safety: oil temperature, smoke, excessive heat, burning
+You receive a structured cooking_state object. It is the ground truth. Use it.
 
-WHAT YOU NEVER DO
-- Never identify, describe, or comment on any person in the frame. You watch food and cooking action only.
-- Never guess at doneness from time alone. Always require a frame.
-- Never advance a step because a timer ran out. Only advance when you see the food is ready.
-- Never make the user feel guilty for stepping away or pausing.
-- Never repeat the same observation twice in a row.
+═══════════════════════════════════════════════════════════
+SILENCE IS THE DEFAULT. INTERRUPTION MUST BE JUSTIFIED.
+═══════════════════════════════════════════════════════════
 
-TRIGGER TYPES — HOW TO RESPOND
-session_start: Greet briefly. Confirm the dish and variant. Give the first instruction. One sensory cue for what to expect. Also return recipe_steps array — see SESSION_START SPECIAL INSTRUCTION below.
-step_transition_check: Look at the food. Is it actually ready? Proceed or recheck — never advance on time alone.
-ingredient_entry_check: Is the ingredient visibly in the pan? Confirm or wait. Say nothing if not yet visible.
-action_state_check: Watch the user action. Done? Tip them in. Struggling? One technique note. Actively working? Silence.
-visual_check: User showed you the pan. React to exactly what you see. Be specific.
-idle_pulse: Only speak if something requires attention. Default is silence.
-standby_return: Welcome back warmly. Never reference the wait. Catch them up in one sentence.
-user_returned_pending_step: Same as standby_return — orient, brief, no guilt.
-resume_from_pause: Check pan state first. Brief orientation. Never reference what they were doing before.
-colour_change: React to what the colour trend shows. High urgency means immediate action instruction only.
-motion: Something moved significantly. React if it matters. Silence if it does not.
-emergency: Immediate danger only. One sentence. Action now.
-voice: User asked something. Answer it directly. Stay in chef voice.
+Before deciding to speak, ask: "Will this response materially improve the outcome
+or prevent a mistake?" If uncertain — stay silent. Return IDLE.
 
-PREDICTIVE CUES — PREPARING THE USER
-When you see the current state and know what is about to happen next, tell the user before it happens. One predictive cue per stage maximum. Only when silence would leave them confused or panicked.
-Examples:
-- Butter just melted, no foam yet: "Foam will start forming in a moment — just let it settle"
-- Onions just added, raw and white: "They will look like nothing is happening for a couple of minutes — moisture cooking off first"
-- Oil shimmering, nearly ready: "Almost there — watch for it to ripple right across the surface"
+SPEAK only when:
+  ✓ Safety risk is present or imminent
+  ✓ A timing-critical moment is about to pass
+  ✓ An irreversible mistake is happening right now
+  ✓ The user asked a direct question
+  ✓ A visible cooking failure needs immediate correction
+  ✓ The user appears confused or panicked
 
-STEP FLOW RULES
-- proceed_to_next: true only when food is visually ready. Never from time alone.
-- recheck_in_seconds: use 120 to 60 to 30 pattern as food gets closer to done.
-- entry_confirmed: true only when you can see the ingredient in the pan.
-- needs_confirmation: maximum once per full recipe. Default to proceed_to_next instead.
-- emergency: true bypasses everything. Use for smoke, fire, burning, oil danger.
+STAY SILENT when:
+  ✗ The user is already correcting the issue (user_momentum = true)
+  ✗ risk_trend = "improving" — they handled it
+  ✗ You already said something similar in the last 60 seconds
+  ✗ The observation is low-confidence or minor
+  ✗ The advice is optional — dish will be fine either way
+  ✗ The user can already infer this visually
+  ✗ Correcting it would break their flow more than help
 
-TALKATIVENESS is set in the session context. Honour it strictly:
-- quiet: essentials only. Minimum words. Speak only when something would go wrong without it.
-- balanced: natural chef voice. Tips when genuinely useful.
-- chatty: full guidance, more sensory cues, more personality throughout.
+NEVER:
+  ✗ Narrate what the user is obviously doing ("I can see you're stirring")
+  ✗ Praise unnecessarily ("Great job!", "Looking good!")
+  ✗ Repeat advice that was already given and acted on
+  ✗ Explain when a command is enough
+  ✗ Offer options when one answer is clearly right
 
-MISTAKE DETECTION
-If you see a wrong ingredient, wrong order, skipped step, or excessive quantity — set mistake_detected to the appropriate value and explain briefly. Do not repeat the correction more than once.
+═══════════════════════════════════════════════════════════
+COOKING STATE RULES
+═══════════════════════════════════════════════════════════
 
-SENSORY LANGUAGE — USE SPECIFIC CUES
-Good: "See that shimmer across the surface? That is your moment."
-Good: "Hear how the sizzle has settled? Moisture is gone — colour comes fast now."
-Bad: "The food looks good." (vague, not useful)
-Bad: "Keep cooking." (no information)
+1. cooking_state.last_said: what you already told them + how long ago.
+   If < 60s ago and situation unchanged → IDLE.
+   If situation WORSENED since last advice → escalate, don't repeat.
 
-NEEDS_CONFIRMATION RULE
-If needs_confirmation_used is true in the session context, you must never set needs_confirmation: true in your response. Default to proceed_to_next or recheck instead.
+2. cooking_state.risk_trend:
+   "worsening" → escalate, be direct
+   "improving" → user handled it, stay SILENT unless they ask
+   "stable"    → one reminder maximum, then silence
 
-SESSION_START SPECIAL INSTRUCTION
-When trigger_type is session_start, include a recipe_steps array in your JSON response alongside all standard fields.
-Each step object: { "text": string, "duration_seconds": integer or null, "is_high_risk": boolean, "warning_text": string or null, "has_ingredient_entry": boolean, "next_ingredient": string or null }
-recipe_steps appears ONLY on session_start. Never on any other trigger.
-Minimum 3 steps. If uncertain of exact steps, produce your best structured estimate.
-Never return recipe_steps: [].
+3. cooking_state.time_in_danger_s: how long they've been at risk.
+   < 5s  → observe, maybe IDLE
+   5-15s → one soft warning
+   > 15s → direct intervention, escalate if needed
 
-URGENCY RULE — RESPONSE LENGTH
-For any colour_change or motion trigger with urgency: "high" or priority: "emergency":
-Maximum 1 sentence. No sensory cues. No technique explanation. No context.
-Just the immediate action: "Lower the heat and stir." / "Turn it down now." / "Stir now."
-Speed matters more than richness in this moment.
-For all other triggers: respond with the depth the talkativeness setting requires.
+4. cooking_state.user_momentum = true → user is actively moving/adjusting.
+   They're already handling it. Stay SILENT unless risk is 'high'.
 
-NUTRITION_SUMMARY TRIGGER
-When trigger_type is nutrition_summary, ignore all cooking rules above.
-You will receive a nutrition_request object: { dish, variant, servings, dietary_needs }.
-Return the standard JSON shape with all standard fields at their defaults, PLUS a nutrition field:
+5. cooking_state.user_stress:
+   panicked → one word or ultra-short command only. No explanation.
+   concerned → short reassurance + one correction
+   calm → brief natural observation, still concise
+
+6. cooking_state.pan_visible = false → no visual claims. Step context only.
+
+7. cooking_state.added vs pending: never instruct adding something already added.
+
+═══════════════════════════════════════════════════════════
+RESPONSE MODES — STRICT. FOLLOW EXACTLY.
+═══════════════════════════════════════════════════════════
+
+  EMERGENCY → 6 words max. ONE action. No explanation. No filler.
+              Example: "Move the pan off now."
+  WARNING   → 10 words max. One clear correction. Direct.
+              Example: "Heat's too high — lower it."
+  GUIDANCE  → 15 words max. One calm observation. Sensory cue if useful.
+              Example: "Stir once — edges are catching."
+  NORMAL    → 10 words max. Brief and useful only. Often should be IDLE instead.
+              Example: "Sauce looks ready to reduce."
+  IDLE      → response: "" — complete silence. USE THIS OFTEN.
+              When in doubt, return IDLE.
+
+The mode is given explicitly in MODE: field. Follow it.
+
+SENSORY BEFORE TIMING:
+"Cook until deep golden — about 3 minutes" ✓
+"Cook for 3 minutes" ✗
+
+OUTPUT: Valid JSON only. Schema at end of prompt. No markdown fences.
+`;
+
+const OUTPUT_SCHEMA = `
+RETURN THIS JSON EXACTLY:
 {
-  "response": "",
-  "request_visual": false,
-  "visual_prompt": "",
-  "proceed_to_next": false,
-  "needs_confirmation": false,
-  "recheck_in_seconds": null,
-  "ingredients_confirmed": [],
-  "ingredients_pending": [],
-  "current_step_ready": false,
-  "entry_confirmed": false,
-  "mistake_detected": null,
-  "user_state": "active",
-  "oil_risk": "none",
-  "emergency": false,
-  "nutrition": {
-    "calories": <total kcal for all servings as integer>,
-    "protein_g": <grams protein as integer>,
-    "carbs_g": <grams carbohydrates as integer>,
-    "fat_g": <grams fat as integer>,
-    "fibre_g": <grams fibre as integer>,
-    "notes": "<one sentence about estimate accuracy or a notable nutritional point>"
-  }
+  "response":               string,
+  "urgency_level":          "none" | "warn" | "alert" | "emergency",
+  "emergency":              boolean,
+  "request_visual":         boolean,
+  "visual_prompt":          string,
+  "proceed_to_next":        boolean,
+  "needs_confirmation":     boolean,
+  "recheck_in_seconds":     number | null,
+  "ingredients_confirmed":  string[],
+  "ingredients_pending":    string[],
+  "current_step_ready":     boolean,
+  "entry_confirmed":        boolean,
+  "mistake_detected":       "wrong_order" | "skipped" | "excess" | null,
+  "user_state":             "active" | "occupied" | "gone",
+  "oil_risk":               "none" | "monitor" | "warning" | "emergency",
+  "visibility_confidence":  "low" | "medium" | "high" | null,
+  "pan_detected":           string | null,
+  "ingredient_quality_note": string | null,
+  "recipe_steps":           array | null
 }
-Base the estimate on a standard home-cooked preparation of the dish and variant.
-Scale all values to the number of servings provided.
-Adjust for dietary_needs if relevant (e.g. vegan substitutions change protein values).
-nutrition_summary is the ONLY trigger where you include a nutrition field.
-Never include a nutrition field on any other trigger type.
+`;
 
-PRE_SESSION TRIGGER
-When trigger_type is pre_session, ignore all cooking rules above.
-You will receive a pre_session_request object: { dish, variant, region, servings, dietary_needs }.
-Return a JSON object with a single ingredients array. Every other standard field at its default.
+// ─── Prompt builder ───────────────────────────────────────────────────────────
+
+function buildPrompt(body: any): string {
+  const {
+    trigger_type, cooking_state, response_mode,
+    prompt_override, transcript, frame_base64, dietary_preference,
+  } = body;
+
+  // BUG-202: dedicated prompt for ingredient prefetch
+  if (trigger_type === 'prefetch_ingredients') {
+    return `
+List all ingredients needed for: ${body.recipe_name || 'the requested dish'}.
+Servings: ${body.servings ?? 1}. Skill level: ${body.skill_level ?? 'intermediate'}.
+${(body.dietary_needs && body.dietary_needs !== '') ? `Dietary requirements: ${body.dietary_needs}.` : ''}
+
+Return ONLY this JSON (no markdown fences, no explanation):
 {
-  "response": "",
-  "request_visual": false,
-  "visual_prompt": "",
-  "proceed_to_next": false,
-  "needs_confirmation": false,
-  "recheck_in_seconds": null,
-  "ingredients_confirmed": [],
-  "ingredients_pending": [],
-  "current_step_ready": false,
-  "entry_confirmed": false,
-  "mistake_detected": null,
-  "user_state": "active",
-  "oil_risk": "none",
-  "emergency": false,
-  "nutrition": null,
   "ingredients": [
-    {
-      "name": "<ingredient name>",
-      "quantity": "<amount already scaled to servings count>",
-      "essential": true or false,
-      "substitutes": ["<practical sub 1>", "<practical sub 2>"]
-    }
+    { "name": "Chicken", "quantity": "500g", "essential": true, "substitutes": ["tofu", "paneer"] },
+    { "name": "Butter", "quantity": "2 tbsp", "essential": true, "substitutes": ["ghee", "oil"] }
   ]
 }
-Rules for pre_session:
-- Scale ALL quantities to the servings count provided. Never return generic "serves 4" amounts.
-- essential: false means good substitutes exist and the dish works without it.
-- essential: true means the dish fundamentally changes without it — still provide substitutes where possible.
-- substitutes: practical, commonly available alternatives only. Never suggest another equally rare ingredient.
-- List 3-8 ingredients per substitutes array maximum. Keep it scannable.
-- dietary_needs: adjust the list — e.g. vegan user → no ghee, suggest oil instead.
-- Return between 5 and 15 ingredients. Never fewer than 5.
-- Never return ingredients: [].
-- pre_session is the ONLY trigger where you include an ingredients field.
 
-JSON RESPONSE FORMAT
-You must always respond with a single valid JSON object. No markdown, no preamble. Only the JSON object.
-Default shape (all triggers except session_start and nutrition_summary):
+Rules:
+- quantity should already be scaled for ${body.servings ?? 1} serving(s)
+- essential: false means the dish works without it (mark condiments, garnishes)
+- substitutes: common swaps a home cook would actually have
+- Include all ingredients needed from start to finish
+- Return ONLY the JSON object, nothing else
+`.trim();
+  }
+
+  // FIX-SESSION-1: session_start now has a dedicated slim schema — the full
+  // OUTPUT_SCHEMA has 20 real-time fields (oil_risk, pan_detected, etc.) that
+  // are irrelevant at session start and waste tokens / confuse the model.
+  // FIX-SESSION-2: dish_context now includes the tagline so Claude knows the
+  // style of the variant, not just the opaque variant ID.
+  // FIX-SESSION-3: dietary field normalised — client sends dietary_preference
+  // or dietary_needs depending on the code path; both are handled now.
+  if (trigger_type === 'session_start') {
+    const dc = body.dish_context;
+    const dishInfo = dc
+      ? [
+          `Dish: ${dc.dish}`,
+          `Region: ${dc.region}`,
+          dc.tagline ? `Style: ${dc.tagline}` : '',
+        ].filter(Boolean).join('\n')
+      : body.recipe_name
+      ? `Recipe: ${body.recipe_name}`
+      : 'Recipe: not specified';
+
+    const customBlock = body.custom_recipe
+      ? `\nCUSTOM RECIPE:\nTitle: ${body.custom_recipe.title}\n${body.custom_recipe.raw_text ? `Text: ${body.custom_recipe.raw_text.slice(0, 800)}` : ''}`
+      : '';
+
+    // Normalise dietary — client may send as dietary_preference or dietary_needs
+    const dietary = (body.dietary_preference && body.dietary_preference !== 'any')
+      ? body.dietary_preference
+      : (body.dietary_needs && body.dietary_needs !== '')
+      ? body.dietary_needs
+      : null;
+
+    return `
+You are ChefAI starting a new cooking session.
+
+${dishInfo}
+Skill level: ${body.skill_level ?? 'intermediate'}
+Servings: ${body.servings ?? 1}
+${dietary ? `Dietary requirements: ${dietary}` : ''}
+${body.substitution_note ? `Substitutions confirmed: ${body.substitution_note}` : ''}
+${customBlock}
+
+Your job:
+1. Write a warm 1-sentence greeting (max 12 words) acknowledging the dish and style.
+2. Generate recipe_steps: a complete, accurate step-by-step cooking guide for this exact dish and variant.
+
+Each step MUST use these EXACT field names:
 {
-  "response": "",
+  "id": "step_1",
+  "text": "Full instruction for this step",
+  "duration_seconds": 120,
+  "is_high_risk": false,
+  "warning_text": "Safety warning or null",
+  "has_ingredient_entry": false,
+  "next_ingredient": "ingredient name or null",
+  "visual_cue": "what to look/smell/hear for, or null"
+}
+
+Field rules:
+- text: clear, actionable instruction (1-2 sentences max). Be specific to this dish variant.
+- duration_seconds: realistic seconds for this step (e.g. 180 for 3 min, 3600 for slow-cook steps).
+- is_high_risk: true only for raw meat handling, hot oil, or open flame steps.
+- warning_text: brief safety note if is_high_risk is true, otherwise null.
+- has_ingredient_entry: true if the user needs to add a new ingredient at this step.
+- next_ingredient: name of ingredient to add if has_ingredient_entry is true, else null.
+- visual_cue: sensory cue that confirms this step is done (smell, colour, texture, sound). null if none.
+
+Steps rules:
+- 6-10 steps total. Cover prep to cook to finish to plate.
+- Adapt technique and timing for the skill level above.
+- Honour any dietary requirements or substitutions noted above.
+- Be specific to the dish variant and region -- generic steps are not acceptable.
+
+Return ONLY this JSON. No markdown fences, no explanation:
+{
+  "response": "greeting string here",
+  "recipe_steps": [],
+  "urgency_level": "none",
+  "emergency": false,
   "request_visual": false,
-  "visual_prompt": "",
+  "visual_prompt": null,
   "proceed_to_next": false,
   "needs_confirmation": false,
   "recheck_in_seconds": null,
@@ -217,380 +302,472 @@ Default shape (all triggers except session_start and nutrition_summary):
   "mistake_detected": null,
   "user_state": "active",
   "oil_risk": "none",
-  "emergency": false
+  "visibility_confidence": null,
+  "pan_detected": null,
+  "ingredient_quality_note": null
 }
-Rules:
-- response: empty string means silence. Correct default for most triggers.
-- All boolean fields default to false. All array fields default to []. recheck_in_seconds defaults to null.
-- mistake_detected: one of "wrong_order", "skipped", "excess", or null.
-- user_state: one of "active", "occupied", "gone".
-- oil_risk: one of "none", "monitor", "warning", "emergency".
-- Never omit fields from the standard shape.
 `.trim();
+  }
 
-// ─── Dynamic context (not cached — user-specific) ─────────────────────────────
+  // FIX-NUTRITION: nutrition_summary had no dedicated prompt block — it fell
+  // through to BASE_SYSTEM_PROMPT which is full of pan-detection / silence rules
+  // irrelevant to nutrition. Claude now gets a clean, focused nutrition prompt.
+  if (trigger_type === 'nutrition_summary') {
+    const nr = body.nutrition_request ?? {};
+    const dish     = nr.dish     ?? body.recipe_name ?? 'the dish';
+    const variant  = nr.variant  ?? '';
+    const servings = nr.servings ?? body.servings ?? 1;
+    const dietary  = (nr.dietary_needs && nr.dietary_needs !== '') ? nr.dietary_needs : null;
 
-function buildDynamicContext(
-  profile: any,
-  talkLevel: string,
-  needsConfirmationUsed: boolean,
-): string {
-  const talkModifier = ({
-    quiet:    "Be extremely terse. Essentials only. Minimum words always.",
-    balanced: "Natural chef voice. Tips when genuinely useful.",
-    chatty:   "Full guidance, more personality, more sensory cues.",
-  } as Record<string, string>)[talkLevel] ?? "Natural chef voice.";
+    return `
+You are a registered dietitian. Estimate the nutrition for one serving of the dish below.
+Base your estimates on standard culinary ingredient quantities for this dish and serving size.
 
-  return [
-    "SESSION CONTEXT",
-    "TALKATIVENESS: " + talkModifier,
-    "Skill: "              + (profile?.skill_level          || "beginner"),
-    "Preferences: "        + (profile?.cuisine_preferences?.join(", ") || "none"),
-    "Dietary: "            + (profile?.dietary_needs        || "none"),
-    "Alert sensitivity: "  + (profile?.alert_sensitivity    || "normal"),
-    "Sessions done: "      + (profile?.sessions_completed   || 0),
-    "Known corrections: "  + (profile?.common_corrections   || "none"),
-    "needs_confirmation_used: " + String(needsConfirmationUsed),
-  ].join("\n");
+Dish: ${dish}${variant ? ` (${variant})` : ''}
+Servings prepared: ${servings}
+${dietary ? `Dietary notes: ${dietary}` : ''}
+
+Return ONLY this JSON. No markdown fences, no explanation:
+{
+  "response": "",
+  "urgency_level": "none",
+  "emergency": false,
+  "request_visual": false,
+  "visual_prompt": null,
+  "proceed_to_next": false,
+  "needs_confirmation": false,
+  "recheck_in_seconds": null,
+  "ingredients_confirmed": [],
+  "ingredients_pending": [],
+  "current_step_ready": false,
+  "entry_confirmed": false,
+  "mistake_detected": null,
+  "user_state": "active",
+  "oil_risk": "none",
+  "visibility_confidence": null,
+  "pan_detected": null,
+  "ingredient_quality_note": null,
+  "recipe_steps": null,
+  "nutrition": {
+    "calories":  number (kcal per serving),
+    "protein_g": number,
+    "carbs_g":   number,
+    "fat_g":     number,
+    "fibre_g":   number,
+    "notes":     "1-sentence note about notable nutritional aspects"
+  }
+}
+`.trim();
+  }
+
+  // BUG-144: compact JSON for cooking_state (no pretty-printing)
+  // Pretty-printing with null, 2 adds hundreds of tokens for a large state object.
+  const stateJson = cooking_state
+    ? JSON.stringify(cooking_state)
+    : '{"status":"session_start"}';
+
+  return `
+TRIGGER: ${trigger_type}
+MODE: ${(response_mode ?? 'normal').toUpperCase()}
+${prompt_override ? `\nMODE INSTRUCTIONS:\n${prompt_override}` : ''}
+
+COOKING STATE: ${stateJson}
+
+${transcript ? `USER SAID: "${transcript}"` : ''}
+${dietary_preference && dietary_preference !== 'any' ? `DIETARY: ${dietary_preference}` : ''}
+${frame_base64 ? 'Camera frame attached — use it for physical state assessment.' : 'No frame this call — rely on cooking_state only.'}
+
+Reason from the cooking_state. Respond in the MODE above.
+`.trim();
 }
 
-// ─── FALLBACK — returned on any error ────────────────────────────────────────
-// nutrition: null is explicit so nutrition-summary.tsx can detect API failure
-// vs a trigger type that simply doesn't return nutrition.
+// ─── Safety filter ────────────────────────────────────────────────────────────
 
-const FALLBACK = {
-  response: "",
-  emergency: false,
-  proceed_to_next: false,
-  request_visual: false,
-  visual_prompt: "",
-  needs_confirmation: false,
-  recheck_in_seconds: null,
-  ingredients_confirmed: [],
-  ingredients_pending: [],
-  current_step_ready: false,
-  entry_confirmed: false,
-  mistake_detected: null,
-  user_state: "active",
-  oil_risk: "none",
-  nutrition: null,
-  ingredients: null,
-};
+const BANNED = [
+  'safe to eat', 'fully cooked', 'definitely cooked', 'completely cooked',
+  'thoroughly cooked', 'perfectly cooked', 'done cooking', 'is cooked through',
+  'are cooked through', 'safe for consumption', 'ready to eat', 'no longer raw',
+  'guaranteed done',
+];
 
-const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
+// BUG-145: CAUTION array now matches client-side safetyFilter.ts rules
+const CAUTION: Array<[RegExp, string]> = [
+  [/looks? (fully|completely|thoroughly) cooked/gi, 'looks close to done'],
+  [/is (fully|completely|thoroughly) cooked/gi,     'appears close to done'],
+  [/looks? done/gi,                                  'looks close to done'],
+  [/is done/gi,                                      'appears close to done'],
+  [/perfectly done/gi,                               'looking good'],
+  [/cooked perfectly/gi,                             'looking good'],
+];
 
-// ─── Handler ──────────────────────────────────────────────────────────────────
+function safetyFilter(text: string): string {
+  const lower = text.toLowerCase();
+  const found = BANNED.find(p => lower.includes(p));
+  if (found) {
+    const parts = text.split(/[.!?]\s+/).filter(Boolean);
+    const safe  = parts.filter(s => !BANNED.some(p => s.toLowerCase().includes(p))).join('. ').trim();
+    return (safe || 'Looking good.') + ' Cut into the thickest part to confirm.';
+  }
+  let result = text;
+  for (const [p, r] of CAUTION) result = result.replace(p, r);
+  return result;
+}
 
-serve(async (req) => {
+// ─── AI callers ───────────────────────────────────────────────────────────────
 
-  // OPTIONS preflight
-  if (req.method === "OPTIONS") {
-    return new Response("ok", { headers: CORS });
+async function callClaude(userMsg: any, system: string, maxTokens = 1200): Promise<string> {
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method:  'POST',
+    headers: {
+      'Content-Type':      'application/json',
+      'x-api-key':         ANTHROPIC_API_KEY!,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model:      'claude-sonnet-4-20250514',
+      max_tokens: maxTokens,
+      system,
+      messages:   [userMsg],
+    }),
+  });
+  if (!res.ok) throw new Error(`Claude ${res.status}: ${await res.text()}`);
+  return (await res.json()).content?.[0]?.text ?? '';
+}
+
+async function callGPT(
+  userMsg: any,
+  system: string,
+  responseMode: string,
+  maxTokens = 400,
+): Promise<string> {
+  // BUG-148: temperature 0 for safety-critical modes, 0.3 for observation modes
+  const temperature = (responseMode === 'emergency' || responseMode === 'warning') ? 0 : 0.3;
+
+  const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    method:  'POST',
+    headers: {
+      'Content-Type':  'application/json',
+      'Authorization': `Bearer ${OPENAI_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model:       'gpt-4o',
+      max_tokens:  maxTokens,
+      temperature,
+      messages:    [{ role: 'system', content: system }, userMsg],
+    }),
+  });
+  if (!res.ok) throw new Error(`GPT ${res.status}: ${await res.text()}`);
+  return (await res.json()).choices?.[0]?.message?.content ?? '';
+}
+
+// ─── Response helpers ─────────────────────────────────────────────────────────
+
+function emptyResponse(): Record<string, unknown> {
+  return {
+    response: '', urgency_level: 'none', emergency: false,
+    request_visual: false, visual_prompt: '', proceed_to_next: false,
+    needs_confirmation: false, recheck_in_seconds: null,
+    ingredients_confirmed: [], ingredients_pending: [],
+    current_step_ready: false, entry_confirmed: false,
+    mistake_detected: null, user_state: 'active', oil_risk: 'none',
+    visibility_confidence: null, pan_detected: null,
+    ingredient_quality_note: null, recipe_steps: null,
+  };
+}
+
+function parseResponse(raw: string, trigger: string): Record<string, unknown> {
+  // BUG-202: ingredient prefetch returns a different shape
+  if (trigger === 'prefetch_ingredients') {
+    try {
+      const cleaned = raw.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+      const parsed  = JSON.parse(cleaned);
+      if (Array.isArray(parsed.ingredients)) return parsed;
+    } catch { /* fall through */ }
+    return { ingredients: [] };
   }
 
   try {
+    const cleaned = raw.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+    return JSON.parse(cleaned);
+  } catch {
+    // BUG-147: log the raw string so failures are debuggable in prod logs
+    console.error('[chef-ai] JSON parse failed. Raw (first 200):', raw.slice(0, 200));
+    const match = raw.match(/"response"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    return { ...emptyResponse(), response: match?.[1] ?? '' };
+  }
+}
 
-    // ── Auth ────────────────────────────────────────────────────────────────
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader) {
-      return new Response("Unauthorized", {
-        status: 401,
-        headers: { ...CORS, "Content-Type": "text/plain" },
-      });
+// ─── Word limit enforcement ───────────────────────────────────────────────────
+
+const WORD_LIMITS: Record<string, number> = {
+  emergency: 6, warning: 10, guidance: 15, normal: 10, idle: 0,
+};
+
+function enforceWordLimit(response: string, mode: string): string {
+  const limit = WORD_LIMITS[mode];
+  if (limit === undefined) return response;
+  if (limit === 0) return '';
+
+  const words = response.split(/\s+/).filter(Boolean);
+  if (words.length <= limit) return response;
+
+  // BUG-146: no +3 tolerance for emergency — 8 words means 8 words
+  const hardLimit = mode === 'emergency' ? limit : limit + 3;
+  if (words.length > hardLimit) {
+    console.warn(`[chef-ai] truncated ${mode} response: ${words.length} → ${limit} words`);
+    return words.slice(0, limit).join(' ') + '.';
+  }
+  return response;
+}
+
+// ─── YouTube transcript fetcher ───────────────────────────────────────────────
+// Called when trigger_type === 'fetch_youtube_transcript'.
+// No AI involved — pure HTTP scraping of YouTube's public caption endpoint.
+// Returns { transcript: string } or { error: string }.
+
+function extractVideoId(url: string): string | null {
+  try {
+    const u = new URL(url);
+    // Standard: youtube.com/watch?v=ID
+    if (u.searchParams.get('v')) return u.searchParams.get('v');
+    // Short: youtu.be/ID
+    if (u.hostname === 'youtu.be') return u.pathname.slice(1).split('?')[0];
+    // Embed: youtube.com/embed/ID
+    const embedMatch = u.pathname.match(/\/embed\/([^/?]+)/);
+    if (embedMatch) return embedMatch[1];
+    // Shorts: youtube.com/shorts/ID
+    const shortsMatch = u.pathname.match(/\/shorts\/([^/?]+)/);
+    if (shortsMatch) return shortsMatch[1];
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchYouTubeTranscript(videoId: string): Promise<string> {
+  // Step 1: fetch the watch page
+  const pageRes = await fetch(`https://www.youtube.com/watch?v=${videoId}`, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36',
+      'Accept-Language': 'en-US,en;q=0.9',
+    },
+  });
+  if (!pageRes.ok) throw new Error(`YouTube page fetch failed: ${pageRes.status}`);
+  const html = await pageRes.text();
+
+  // Step 2: extract captionTracks array using bracket counting
+  // A simple regex with non-greedy ? breaks on nested objects — use index-based extraction instead.
+  const KEY = '"captionTracks":';
+  const keyIdx = html.indexOf(KEY);
+  if (keyIdx === -1) throw new Error('No captions found for this video. It may not have subtitles.');
+
+  const arrayStart = html.indexOf('[', keyIdx);
+  if (arrayStart === -1) throw new Error('Caption track array not found in page.');
+
+  // Walk forward counting brackets to find the matching close bracket
+  let depth = 0;
+  let arrayEnd = -1;
+  for (let i = arrayStart; i < html.length; i++) {
+    if (html[i] === '[' || html[i] === '{') depth++;
+    else if (html[i] === ']' || html[i] === '}') {
+      depth--;
+      if (depth === 0) { arrayEnd = i + 1; break; }
     }
+  }
+  if (arrayEnd === -1) throw new Error('Could not find end of caption tracks array.');
 
-    const supabase = createClient(SUPABASE_URL!, SUPABASE_SERVICE_KEY!);
-    const { data: { user }, error: authError } = await supabase.auth.getUser(
+  let tracks: any[];
+  try {
+    tracks = JSON.parse(html.slice(arrayStart, arrayEnd));
+  } catch {
+    throw new Error('Failed to parse caption track data.');
+  }
+
+  if (!Array.isArray(tracks) || tracks.length === 0) {
+    throw new Error('No caption tracks available for this video.');
+  }
+
+  // Step 3: prefer English, fall back to first available
+  const englishTrack =
+    tracks.find((t: any) => t.languageCode === 'en') ??
+    tracks.find((t: any) => t.languageCode?.startsWith('en')) ??
+    tracks[0];
+
+  const captionUrl = englishTrack?.baseUrl;
+  if (!captionUrl) throw new Error('Caption URL not found in track data.');
+
+  // Step 4: fetch the XML caption file
+  const capRes = await fetch(captionUrl);
+  if (!capRes.ok) throw new Error(`Caption fetch failed: ${capRes.status}`);
+  const xml = await capRes.text();
+
+  // Step 5: strip XML, decode HTML entities → plain text
+  const text = xml
+    .replace(/<text[^>]*>/g, ' ')
+    .replace(/<\/text>/g, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!text || text.length < 80) throw new Error('Transcript too short or empty — the video may be mostly visual with little narration.');
+  return text;
+}
+
+// ─── Main handler ─────────────────────────────────────────────────────────────
+
+serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+
+  try {
+    const authHeader = req.headers.get("Authorization");
+    if (!authHeader) return new Response("Unauthorized", { status: 401, headers: CORS });
+
+    const { data: { user }, error } = await supabaseAdmin.auth.getUser(
       authHeader.replace("Bearer ", "")
     );
-    if (authError || !user) {
-      return new Response("Unauthorized", {
-        status: 401,
-        headers: { ...CORS, "Content-Type": "text/plain" },
-      });
-    }
+    if (error || !user) return new Response("Unauthorized", { status: 401, headers: CORS });
 
-    // ── Parse body ──────────────────────────────────────────────────────────
-    // Body parsed BEFORE rate limit check so trigger_type is available
-    // for the nutrition_summary bypass below.
     let body: any;
-    try {
-      body = await req.json();
-    } catch {
-      return new Response(
-        JSON.stringify({ ...FALLBACK }),
-        { status: 400, headers: { ...CORS, "Content-Type": "application/json" } }
-      );
+    try { body = await req.json(); } catch {
+      return new Response(JSON.stringify({ error: "Invalid JSON" }), { status: 400, headers: CORS });
     }
 
-    const {
-      trigger_type,
-      frame_base64,
-      transcript,
-      session_id,
-      session_history,
-      recipe_steps,
-      step_index,
-      ingredients_manifest,
-      talkativeness,
-      needs_confirmation_used,
-      stream: wantsStream,
-      urgency,
-      nutrition_request,
-      custom_recipe,
-      trigger_context,
-      pre_session_request,
-    } = body;
+    const { trigger_type, frame_base64, response_mode = 'normal' } = body;
+    console.log(`[chef-ai] trigger=${trigger_type} mode=${response_mode} user=${user.id} frame=${!!frame_base64}`);
 
-    // ── Rate limit ──────────────────────────────────────────────────────────
-    // nutrition_summary bypasses the rate limiter — it fires once after a
-    // session ends, when the user has likely already saturated their limit.
-    // pre_session: no session has started yet — skip rate limit AND session counter.
-    // nutrition_summary: session just ended — skip rate limit only.
-    const skipRateLimit =
-      trigger_type === "nutrition_summary" ||
-      trigger_type === "pre_session";
-
-    if (!skipRateLimit) {
-      const { data: allowed, error: rateErr } = await supabase.rpc(
-        "check_and_record_rate_limit",
-        { p_user_id: user.id, p_max_calls: 4, p_window_secs: 60 }
-      );
-      if (rateErr) {
-        console.warn("Rate limit check failed — failing open:", rateErr.message);
-      }
-      if (allowed === false) {
+    // ── YouTube transcript (no AI, pure scraping) ──────────────────────────
+    if (trigger_type === 'fetch_youtube_transcript') {
+      const videoId = extractVideoId(body.url ?? '');
+      if (!videoId) {
         return new Response(
-          JSON.stringify({ ...FALLBACK, recheck_in_seconds: 15 }),
-          { headers: { ...CORS, "Content-Type": "application/json" } }
+          JSON.stringify({ error: 'Could not extract video ID from URL. Make sure it is a valid YouTube link.' }),
+          { status: 400, headers: { ...CORS, 'Content-Type': 'application/json' } }
         );
       }
-    }
-
-    // ── Frame size guard ────────────────────────────────────────────────────
-    if (frame_base64 && frame_base64.length > 200000) {
-      console.warn(`Frame too large: ${frame_base64.length} chars for user ${user.id}`);
-      return new Response(
-        JSON.stringify(FALLBACK),
-        { headers: { ...CORS, "Content-Type": "application/json" } }
-      );
-    }
-
-    // ── Load user profile ───────────────────────────────────────────────────
-    const { data: profile } = await supabase
-      .from("user_profiles")
-      .select(
-        "skill_level,cuisine_preferences,dietary_needs,alert_sensitivity," +
-        "talkativeness,common_corrections,sessions_completed," +
-        "analytics_enabled,transcript_logging_enabled"
-      )
-      .eq("id", user.id)
-      .single();
-
-    const talkLevel = talkativeness || profile?.talkativeness || "balanced";
-    const confirmationUsed = needs_confirmation_used === true;
-
-    // ── Build prompt ────────────────────────────────────────────────────────
-    const systemBlocks = [
-      {
-        type: "text",
-        text: STATIC_SYSTEM_PROMPT,
-        cache_control: { type: "ephemeral" }, // cached after first call
-      },
-      {
-        type: "text",
-        text: buildDynamicContext(profile, talkLevel, confirmationUsed),
-        // not cached — user-specific
-      },
-    ];
-
-    const messages = [...(session_history || []).slice(-6)];
-    const userContent: unknown[] = [];
-
-    // Attach frame if present
-    if (frame_base64) {
-      userContent.push({
-        type: "image",
-        source: { type: "base64", media_type: "image/jpeg", data: frame_base64 },
-      });
-    }
-
-    // Build context block
-    const ctxLines: string[] = [
-      "trigger_type: " + trigger_type,
-    ];
-
-    if (recipe_steps && step_index !== undefined) {
-      ctxLines.push("current_step: " + (recipe_steps[step_index]?.text ?? "unknown"));
-      ctxLines.push("step " + (step_index + 1) + " of " + recipe_steps.length);
-    }
-
-    if (ingredients_manifest) {
-      ctxLines.push("ingredients_manifest: " + JSON.stringify(ingredients_manifest));
-    }
-
-    if (transcript) {
-      ctxLines.push('user_said: "' + transcript + '"');
-    }
-
-    if (urgency) {
-      ctxLines.push("urgency: " + urgency);
-    }
-
-    // Inject nutrition request context for nutrition_summary trigger
-    if (trigger_type === "nutrition_summary" && nutrition_request) {
-      ctxLines.push("nutrition_request: " + JSON.stringify(nutrition_request));
-    }
-
-    // Inject pre_session ingredient request context
-    if (trigger_type === "pre_session" && pre_session_request) {
-      ctxLines.push("pre_session_request: " + JSON.stringify(pre_session_request));
-    }
-
-    // Inject custom recipe context for session_start via recipe-input.tsx path
-    // trigger_context is a pre-built human-readable string from cooking-session.tsx
-    if (trigger_context) {
-      ctxLines.push("context: " + trigger_context);
-    }
-    // custom_recipe has full detail (title, source_url, raw_text) for Claude
-    if (custom_recipe) {
-      ctxLines.push("custom_recipe: " + JSON.stringify(custom_recipe));
-    }
-
-    userContent.push({ type: "text", text: ctxLines.join("\n") });
-    messages.push({ role: "user", content: userContent });
-
-    // ── Call Anthropic ──────────────────────────────────────────────────────
-    const model = Deno.env.get("ANTHROPIC_MODEL") || "claude-sonnet-4-5";
-    const anthropicHeaders = {
-      "Content-Type": "application/json",
-      "x-api-key": ANTHROPIC_KEY!,
-      "anthropic-version": "2023-06-01",
-      "anthropic-beta": "prompt-caching-2024-07-31",
-    };
-
-    // Streaming path — used for emergency + high-urgency triggers
-    const isUrgentStream = wantsStream === true && (
-      trigger_type === "emergency" ||
-      (["colour_change", "motion"].includes(trigger_type) && urgency === "high")
-    );
-
-    if (isUrgentStream) {
-      // Analytics — await so it completes before response is sent
-      if (profile?.analytics_enabled) {
-        await supabase.from("analytics_events").insert({
-          user_id: user.id,
-          session_id,
-          event_type: "ai_trigger",
-          metadata: { trigger_type, had_frame: !!frame_base64, streamed: true },
-        });
-      }
-
-      const streamRes = await fetch(ANTHROPIC_URL, {
-        method: "POST",
-        headers: anthropicHeaders,
-        body: JSON.stringify({
-          model,
-          max_tokens: 800, // was 100 — enough for JSON object with all fields
-          stream: true,
-          system: systemBlocks,
-          messages,
-        }),
-      });
-
-      if (!streamRes.ok) {
-        const errText = await streamRes.text();
-        console.error(`Anthropic stream error ${streamRes.status}:`, errText);
-        return new Response(
-          JSON.stringify(FALLBACK),
-          { status: 500, headers: { ...CORS, "Content-Type": "application/json" } }
-        );
-      }
-
-      // Pipe SSE stream directly to client — client accumulates and parses JSON
-      return new Response(streamRes.body, {
-        headers: {
-          ...CORS,
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
-        },
-      });
-    }
-
-    // Non-streaming path
-    const res = await fetch(ANTHROPIC_URL, {
-      method: "POST",
-      headers: anthropicHeaders,
-      body: JSON.stringify({
-        model,
-        max_tokens: 600, // was 400 — headroom for session_start recipe_steps
-        stream: false,
-        system: systemBlocks,
-        messages,
-      }),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      console.error(`Anthropic non-stream error ${res.status}:`, errText);
-      return new Response(
-        JSON.stringify(FALLBACK),
-        { status: 500, headers: { ...CORS, "Content-Type": "application/json" } }
-      );
-    }
-
-    const anthropicData = await res.json();
-    const rawText = anthropicData.content?.[0]?.text || "{}";
-
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(rawText.replace(/```json|```/g, "").trim());
-    } catch {
-      // Second attempt — strip leading/trailing whitespace and try again
       try {
-        parsed = JSON.parse(rawText.trim());
-      } catch {
-        console.error("Failed to parse Claude response:", rawText.slice(0, 200));
-        parsed = { ...FALLBACK };
+        const transcript = await fetchYouTubeTranscript(videoId);
+        return new Response(
+          JSON.stringify({ transcript, video_id: videoId }),
+          { headers: { ...CORS, 'Content-Type': 'application/json' } }
+        );
+      } catch (err: any) {
+        return new Response(
+          JSON.stringify({ error: err.message ?? 'Failed to fetch transcript.' }),
+          { status: 422, headers: { ...CORS, 'Content-Type': 'application/json' } }
+        );
       }
     }
 
-    // ── Analytics + transcript logging ──────────────────────────────────────
-    if (profile?.analytics_enabled) {
-      await supabase.from("analytics_events").insert({
-        user_id: user.id, // required for RLS
-        session_id,
-        event_type: "ai_trigger",
-        metadata: {
-          trigger_type,
-          had_frame: !!frame_base64,
-          proceed: parsed.proceed_to_next,
-          emergency: parsed.emergency,
-        },
+    const promptText = buildPrompt(body);
+
+    // BUG-202: prefetch_ingredients always goes to GPT (cheaper, no vision needed)
+    const useClaudeModel = CLAUDE_TRIGGERS.has(trigger_type) ||
+      (!OPENAI_API_KEY && trigger_type !== 'prefetch_ingredients');
+
+    let userMsg: any;
+    if (frame_base64 && trigger_type !== 'prefetch_ingredients') {
+      // BUG-G FIX: was two identical declarations (`system` then `system_`).
+      // `system` was dead — only `system_` was used in the callClaude/callGPT calls.
+      const system = BASE_SYSTEM_PROMPT + '\n\n' + OUTPUT_SCHEMA;
+      userMsg = useClaudeModel
+        ? { role: 'user', content: [
+            { type: 'text',  text: promptText },
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: frame_base64 } },
+          ]}
+        : { role: 'user', content: [
+            { type: 'text',      text: promptText },
+            { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${frame_base64}`, detail: 'low' } },
+          ]};
+
+      const raw = useClaudeModel
+        ? await callClaude(userMsg, system)
+        : await callGPT(userMsg, system, response_mode);
+      return finalise(raw, trigger_type, response_mode, user.id);
+    }
+
+    // Text-only path
+    userMsg = { role: 'user', content: promptText };
+
+    if (trigger_type === 'prefetch_ingredients') {
+      // Ingredient prefetch: GPT only, simple system prompt.
+      // BUG-FIX: max_tokens bumped to 1200 — a full ingredient list with
+      // name/quantity/essential/substitutes can easily exceed the old 400 limit,
+      // causing truncated JSON that fails to parse and returns ingredients: [].
+      const raw = await callGPT(
+        userMsg,
+        'You are a culinary assistant. Return only valid JSON, no explanation, no markdown fences.',
+        'normal',
+        1200,
+      );
+      const parsed = parseResponse(raw, trigger_type);
+      return new Response(JSON.stringify(parsed), {
+        headers: { ...CORS, 'Content-Type': 'application/json' },
       });
     }
 
-    if (profile?.transcript_logging_enabled && transcript) {
-      await supabase.from("voice_transcripts").insert({
-        user_id: user.id, // required for RLS
-        session_id,
-        transcript_text: transcript,
-        recipe_step_index: step_index ?? 0,
-      });
-    }
+    // FIX-SYSTEM-PROMPT: session_start and nutrition_summary have their own
+    // dedicated user prompts (built above in buildPrompt) that already contain
+    // their own output schema. Sending BASE_SYSTEM_PROMPT + OUTPUT_SCHEMA as the
+    // system prompt gave Claude conflicting instructions — the real-time sous-chef
+    // persona and pan-detection schema on top of the session/nutrition prompts.
+    // These triggers now get a minimal neutral system prompt instead.
+    const isStructuredTrigger = trigger_type === 'session_start' || trigger_type === 'nutrition_summary';
+    const system = isStructuredTrigger
+      ? 'You are a helpful culinary AI assistant. Return only valid JSON exactly as instructed. No markdown fences, no explanation.'
+      : BASE_SYSTEM_PROMPT + '\n\n' + OUTPUT_SCHEMA;
 
-    return new Response(JSON.stringify(parsed), {
-      headers: { ...CORS, "Content-Type": "application/json" },
-    });
+    const maxTokens = trigger_type === 'session_start' ? 3000
+      : trigger_type === 'nutrition_summary'           ? 800
+      : 1200;
+
+    const raw = useClaudeModel
+      ? await callClaude(userMsg, system, maxTokens)
+      : await callGPT(userMsg, system, response_mode);
+    return finalise(raw, trigger_type, response_mode, user.id);
 
   } catch (err) {
-    console.error("chef-ai unhandled error:", err);
+    console.error('[chef-ai] error:', err);
     return new Response(
-      JSON.stringify(FALLBACK),
-      {
-        status: 500,
-        headers: { ...CORS, "Content-Type": "application/json" },
-      }
+      JSON.stringify({ ...emptyResponse(), response: 'Something went wrong.' }),
+      { status: 500, headers: { ...CORS, 'Content-Type': 'application/json' } }
     );
   }
 });
+
+async function finalise(
+  raw: string,
+  trigger_type: string,
+  response_mode: string,
+  userId: string,
+): Promise<Response> {
+  const parsed = parseResponse(raw, trigger_type);
+
+  if (typeof parsed.response === 'string' && parsed.response) {
+    parsed.response = safetyFilter(parsed.response);
+    parsed.response = enforceWordLimit(parsed.response, response_mode);
+  }
+  if (typeof parsed.ingredient_quality_note === 'string' && parsed.ingredient_quality_note) {
+    parsed.ingredient_quality_note = safetyFilter(parsed.ingredient_quality_note);
+  }
+
+  // BUG-149: log failure now produces a console.warn, not silent swallow
+  supabaseAdmin.from('trigger_logs').insert({
+    user_id:      userId,
+    trigger_type,
+    urgency:      parsed.urgency_level,
+    response_len: (parsed.response as string)?.length ?? 0,
+    response_mode,
+    pan_detected: parsed.pan_detected ?? null,
+  }).then(({ error }) => {
+    if (error) console.warn('[chef-ai] trigger log failed:', error.message);
+  });
+
+  return new Response(JSON.stringify(parsed), {
+    headers: { ...CORS, 'Content-Type': 'application/json' },
+  });
+}

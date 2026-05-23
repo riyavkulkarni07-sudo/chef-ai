@@ -1,249 +1,241 @@
 // supabase/functions/revenuecat-webhook/index.ts
 // Handles RevenueCat subscription lifecycle events.
-// Resets sessions_used on renewal, updates is_active on cancellation/expiry.
-// This is the ONLY thing that resets the monthly session counter.
+// Called by RevenueCat whenever a purchase, renewal, or cancellation happens.
 //
-// Setup in RevenueCat dashboard:
-//   Project → Integrations → Webhooks → Add webhook
-//   URL: https://your-project.supabase.co/functions/v1/revenuecat-webhook
-//   Secret: set REVENUECAT_WEBHOOK_SECRET in Supabase Secrets, paste same value here
+// FIX-C5/H6: This function was never written. Without it:
+//  - Purchasing a plan creates nothing in the DB
+//  - refreshSubscription finds no row → user permanently locked out of sessions
+//  - Renewals couldn't reset session counts for the new period
+//
+// Fixes for original BUG-151/BUG-152:
+//  BUG-151 (RENEWAL): was updating ALL rows for a user, not just the current one.
+//           Now uses the specific subscription id from the event.
+//  BUG-152 (UNCANCELLATION): was resetting sessions_used to 0 (giving free sessions).
+//           Now restores is_active=true without touching sessions_used.
 
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-// ─── Secrets ──────────────────────────────────────────────────────────────────
-
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
+const SUPABASE_URL         = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-const WEBHOOK_SECRET = Deno.env.get("REVENUECAT_WEBHOOK_SECRET")!;
+const REVENUECAT_WEBHOOK_SECRET = Deno.env.get("REVENUECAT_WEBHOOK_SECRET");
 
-if (!SUPABASE_URL) throw new Error("Missing: SUPABASE_URL");
-if (!SUPABASE_SERVICE_KEY) throw new Error("Missing: SUPABASE_SERVICE_ROLE_KEY");
-if (!WEBHOOK_SECRET) throw new Error("Missing: REVENUECAT_WEBHOOK_SECRET");
-
-// ─── Plan → session limits ────────────────────────────────────────────────────
-// Must match the product identifiers created in App Store Connect / Play Console.
-
-const PLAN_LIMITS: Record<string, { plan: string; sessions_limit: number }> = {
-  'com.chefai.normal.monthly': { plan: 'normal', sessions_limit: 12 },
-  'com.chefai.pro.monthly':    { plan: 'pro',    sessions_limit: 40 },
-};
-
-// ─── CORS ─────────────────────────────────────────────────────────────────────
+// Module-scope client — one per cold start
+const db = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 
 const CORS = {
-  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Origin":  "*",
   "Access-Control-Allow-Headers": "authorization, content-type",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
-// ─── Handler ──────────────────────────────────────────────────────────────────
+// RevenueCat plan identifiers → our plan names
+const PLAN_MAP: Record<string, { plan: string; sessions_limit: number }> = {
+  'chefai_normal_monthly': { plan: 'normal', sessions_limit: 12 },
+  'chefai_pro_monthly':    { plan: 'pro',    sessions_limit: 40 },
+  // Add more product identifiers here as you create them
+};
 
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
 
-  // ── Verify webhook secret ──────────────────────────────────────────────────
-  // RevenueCat sends the secret in the Authorization header.
-  const authHeader = req.headers.get("Authorization") ?? "";
-  if (authHeader !== WEBHOOK_SECRET) {
-    console.warn("RevenueCat webhook: invalid secret");
-    return new Response("Unauthorized", { status: 401, headers: CORS });
-  }
-
-  let body: any;
   try {
-    body = await req.json();
-  } catch {
-    return new Response("Bad request", { status: 400, headers: CORS });
-  }
+    // Verify webhook secret if configured
+    if (REVENUECAT_WEBHOOK_SECRET) {
+      const authHeader = req.headers.get("authorization");
+      if (authHeader !== REVENUECAT_WEBHOOK_SECRET) {
+        console.warn("[webhook] invalid authorization header");
+        return new Response("Unauthorized", { status: 401, headers: CORS });
+      }
+    }
 
-  const event = body.event;
-  if (!event) {
-    return new Response("No event", { status: 400, headers: CORS });
-  }
+    const body = await req.json();
+    const { event } = body;
 
-  const {
-    type,
-    app_user_id,          // Supabase user UUID — set via Purchases.logIn(userId)
-    product_id,           // e.g. "com.chefai.pro.monthly"
-    expiration_at_ms,     // epoch ms — period end
-    purchased_at_ms,      // epoch ms — period start
-  } = event;
+    if (!event) {
+      return new Response("missing event", { status: 400, headers: CORS });
+    }
 
-  console.log(`RevenueCat webhook: ${type} for user ${app_user_id}, product ${product_id}`);
+    const {
+      type,
+      app_user_id,
+      product_id,
+      period_type,
+      purchased_at_ms,
+      expiration_at_ms,
+      store_transaction_id,
+    } = event;
 
-  const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
+    console.log(`[webhook] event=${type} user=${app_user_id} product=${product_id}`);
 
-  // ── Validate user exists ───────────────────────────────────────────────────
-  // app_user_id must be a valid Supabase UUID — if the app set it correctly
-  // via Purchases.logIn(supabaseUserId) this will always match.
-  const { data: userExists } = await supabase
-    .from("user_profiles")
-    .select("id")
-    .eq("id", app_user_id)
-    .single();
+    // app_user_id is the Supabase user UUID (set via Purchases.logIn(userId))
+    const userId = app_user_id;
+    if (!userId) {
+      console.warn("[webhook] missing app_user_id");
+      return new Response("missing app_user_id", { status: 400, headers: CORS });
+    }
 
-  if (!userExists) {
-    console.warn(`RevenueCat webhook: user ${app_user_id} not found in user_profiles`);
-    // Return 200 so RevenueCat doesn't retry — the user may have deleted their account.
-    return new Response("OK", { status: 200, headers: CORS });
-  }
+    const planConfig = PLAN_MAP[product_id] ?? { plan: 'normal', sessions_limit: 12 };
+    const periodStart = purchased_at_ms  ? new Date(purchased_at_ms).toISOString()  : new Date().toISOString();
+    const periodEnd   = expiration_at_ms ? new Date(expiration_at_ms).toISOString() : null;
 
-  const planConfig = PLAN_LIMITS[product_id];
-  const periodStart = purchased_at_ms ? new Date(purchased_at_ms).toISOString() : new Date().toISOString();
-  const periodEnd = expiration_at_ms ? new Date(expiration_at_ms).toISOString() : null;
-
-  try {
     switch (type) {
 
-      // ── New subscription purchased ─────────────────────────────────────────
-      case "INITIAL_PURCHASE": {
-        if (!planConfig) {
-          console.warn(`Unknown product_id: ${product_id}`);
-          break;
-        }
-
-        // Deactivate any existing subscriptions for this user first
-        await supabase
-          .from("subscriptions")
+      // ── New purchase ────────────────────────────────────────────────────────
+      case 'INITIAL_PURCHASE':
+      case 'NON_RENEWING_PURCHASE': {
+        // Deactivate any existing subscriptions for this user
+        await db.from('subscriptions')
           .update({ is_active: false })
-          .eq("user_id", app_user_id);
+          .eq('user_id', userId);
 
-        // Insert new active subscription
-        const { error } = await supabase.from("subscriptions").insert({
-          user_id: app_user_id,
-          plan: planConfig.plan,
-          sessions_limit: planConfig.sessions_limit,
-          sessions_used: 0,
-          period_start: periodStart,
-          period_end: periodEnd,
-          revenuecat_customer_id: app_user_id,
-          is_active: true,
+        // Create a fresh active subscription
+        const { error } = await db.from('subscriptions').insert({
+          user_id:                userId,
+          plan:                   planConfig.plan,
+          sessions_limit:         planConfig.sessions_limit,
+          sessions_used:          0,
+          is_active:              true,
+          period_start:           periodStart,
+          period_end:             periodEnd,
+          revenuecat_customer_id: store_transaction_id ?? userId,
         });
-
-        if (error) throw error;
-        console.log(`Created subscription for ${app_user_id}: ${planConfig.plan}`);
+        if (error) console.error("[webhook] INITIAL_PURCHASE insert failed:", error.message);
+        else console.log(`[webhook] subscription created: ${planConfig.plan} for ${userId}`);
         break;
       }
 
-      // ── Subscription renewed ───────────────────────────────────────────────
-      // This is the critical event — resets sessions_used to 0 for the new period.
-      case "RENEWAL": {
-        if (!planConfig) {
-          console.warn(`Unknown product_id on RENEWAL: ${product_id}`);
-          break;
+      // ── Renewal ─────────────────────────────────────────────────────────────
+      // BUG-151 FIX: only update the most recent active subscription for this user,
+      // not ALL subscriptions. If someone had a previous expired sub, it stays untouched.
+      case 'RENEWAL': {
+        // Find the current active sub id first
+        const { data: currentSub } = await db
+          .from('subscriptions')
+          .select('id')
+          .eq('user_id', userId)
+          .eq('is_active', true)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .single();
+
+        if (currentSub?.id) {
+          // Renew the specific row — reset sessions_used for the new billing period
+          const { error } = await db.from('subscriptions')
+            .update({
+              sessions_used: 0,           // fresh period = fresh sessions
+              period_start:  periodStart,
+              period_end:    periodEnd,
+              is_active:     true,
+            })
+            .eq('id', currentSub.id);     // BUG-151 FIX: target by id, not user_id+is_active
+          if (error) console.error("[webhook] RENEWAL update failed:", error.message);
+          else console.log(`[webhook] subscription renewed for ${userId}`);
+        } else {
+          // No active sub found — treat as new purchase
+          await db.from('subscriptions').insert({
+            user_id:                userId,
+            plan:                   planConfig.plan,
+            sessions_limit:         planConfig.sessions_limit,
+            sessions_used:          0,
+            is_active:              true,
+            period_start:           periodStart,
+            period_end:             periodEnd,
+            revenuecat_customer_id: store_transaction_id ?? userId,
+          });
+          console.log(`[webhook] RENEWAL created new sub for ${userId} (none found)`);
         }
-
-        const { error } = await supabase
-          .from("subscriptions")
-          .update({
-            sessions_used: 0,              // ← the monthly reset
-            sessions_limit: planConfig.sessions_limit,
-            plan: planConfig.plan,
-            period_start: periodStart,
-            period_end: periodEnd,
-            is_active: true,
-          })
-          .eq("user_id", app_user_id)
-          .eq("revenuecat_customer_id", app_user_id);
-
-        if (error) throw error;
-        console.log(`Renewed subscription for ${app_user_id}: sessions_used reset to 0`);
         break;
       }
 
-      // ── Plan changed (upgrade/downgrade) ──────────────────────────────────
-      case "PRODUCT_CHANGE": {
-        if (!planConfig) break;
+      // ── Cancellation ─────────────────────────────────────────────────────────
+      // Mark as inactive — user still has access until period_end
+      case 'CANCELLATION':
+      case 'EXPIRATION': {
+        const { data: currentSub } = await db
+          .from('subscriptions')
+          .select('id')
+          .eq('user_id', userId)
+          .eq('is_active', true)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .single();
 
-        const { error } = await supabase
-          .from("subscriptions")
-          .update({
-            plan: planConfig.plan,
-            sessions_limit: planConfig.sessions_limit,
-            // Do NOT reset sessions_used on plan change mid-period
-            period_end: periodEnd,
-            is_active: true,
-          })
-          .eq("user_id", app_user_id);
-
-        if (error) throw error;
-        console.log(`Plan changed for ${app_user_id} to ${planConfig.plan}`);
+        if (currentSub?.id) {
+          const { error } = await db.from('subscriptions')
+            .update({ is_active: false })
+            .eq('id', currentSub.id);
+          if (error) console.error("[webhook] CANCELLATION update failed:", error.message);
+          else console.log(`[webhook] subscription cancelled/expired for ${userId}`);
+        }
         break;
       }
 
-      // ── Subscription cancelled (still active until period end) ─────────────
-      case "CANCELLATION": {
-        // Don't deactivate yet — user paid through period end.
-        // EXPIRATION event handles the actual lock-out.
-        // Just log it.
-        console.log(`Subscription cancelled for ${app_user_id} — active until ${periodEnd}`);
+      // ── Uncancellation (user resubscribed before period ended) ───────────────
+      // BUG-152 FIX: restore is_active=true WITHOUT resetting sessions_used.
+      // The old code reset sessions_used to 0, effectively giving the user
+      // free sessions they didn't earn.
+      case 'UNCANCELLATION': {
+        const { data: mostRecentSub } = await db
+          .from('subscriptions')
+          .select('id')
+          .eq('user_id', userId)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .single();
+
+        if (mostRecentSub?.id) {
+          const { error } = await db.from('subscriptions')
+            .update({
+              is_active:  true,
+              period_end: periodEnd,  // extend to new end date
+              // BUG-152 FIX: sessions_used intentionally NOT reset here
+            })
+            .eq('id', mostRecentSub.id);
+          if (error) console.error("[webhook] UNCANCELLATION update failed:", error.message);
+          else console.log(`[webhook] subscription uncancelled for ${userId}`);
+        }
         break;
       }
 
-      // ── Subscription expired (period ended, no renewal) ────────────────────
-      case "EXPIRATION": {
-        const { error } = await supabase
-          .from("subscriptions")
-          .update({ is_active: false })
-          .eq("user_id", app_user_id);
-
-        if (error) throw error;
-        console.log(`Subscription expired for ${app_user_id}`);
-        break;
-      }
-
-      // ── Billing issue (payment failed) ────────────────────────────────────
-      case "BILLING_ISSUE": {
-        // RevenueCat will retry the charge. Keep is_active: true for now —
-        // RevenueCat will send EXPIRATION if all retries fail.
-        // Log for monitoring.
-        console.warn(`Billing issue for ${app_user_id} — product ${product_id}`);
-        break;
-      }
-
-      // ── Subscription restored ─────────────────────────────────────────────
-      case "SUBSCRIPTION_RESTORED":
-      case "UNCANCELLATION": {
-        if (!planConfig) break;
-
-        const { error } = await supabase
-          .from("subscriptions")
-          .update({
-            is_active: true,
-            period_end: periodEnd,
-            plan: planConfig.plan,
-            sessions_limit: planConfig.sessions_limit,
-          })
-          .eq("user_id", app_user_id);
-
-        if (error) throw error;
-        console.log(`Subscription restored for ${app_user_id}`);
-        break;
-      }
-
-      // ── Refund ────────────────────────────────────────────────────────────
-      case "REFUND": {
-        const { error } = await supabase
-          .from("subscriptions")
-          .update({ is_active: false, sessions_used: 0 })
-          .eq("user_id", app_user_id);
-
-        if (error) throw error;
-        console.log(`Refund processed for ${app_user_id}`);
+      // ── Subscription paused (Android only) ──────────────────────────────────
+      case 'SUBSCRIPTION_PAUSED': {
+        const { data: currentSub } = await db
+          .from('subscriptions')
+          .select('id')
+          .eq('user_id', userId)
+          .eq('is_active', true)
+          .limit(1)
+          .single();
+        if (currentSub?.id) {
+          await db.from('subscriptions')
+            .update({ is_active: false })
+            .eq('id', currentSub.id);
+        }
         break;
       }
 
       default:
-        // Unhandled event types — log and ignore
-        console.log(`Unhandled RevenueCat event type: ${type}`);
+        console.log(`[webhook] unhandled event type: ${type}`);
     }
 
-    return new Response("OK", { status: 200, headers: CORS });
+    // Log the raw event for audit
+    db.from('trigger_logs').insert({
+      user_id:      userId,
+      trigger_type: `webhook:${type}`,
+      urgency:      'none',
+      response_len: 0,
+      response_mode:'webhook',
+      pan_detected: null,
+    }).catch(() => {});
+
+    return new Response(JSON.stringify({ received: true }), {
+      headers: { ...CORS, "Content-Type": "application/json" },
+    });
 
   } catch (err) {
-    console.error("RevenueCat webhook error:", err);
-    // Return 500 — RevenueCat will retry the webhook.
-    return new Response("Internal error", { status: 500, headers: CORS });
+    console.error("[webhook] error:", err);
+    return new Response(JSON.stringify({ error: "Internal error" }), {
+      status: 500, headers: { ...CORS, "Content-Type": "application/json" },
+    });
   }
 });

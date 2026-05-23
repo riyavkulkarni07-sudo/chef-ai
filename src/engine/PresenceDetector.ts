@@ -1,37 +1,64 @@
 // src/engine/PresenceDetector.ts
 // On-device presence detection. Runs entirely locally — no API calls.
-// Detects user active / occupied / gone based on camera motion.
-// Drives standby mode. Never identifies people.
 //
-// Bug fix:
-//  - start() now clears any existing interval before creating a new one.
-//    Previously, calling start() twice (component remount, AppState resume)
-//    created a second tick loop alongside the first — both firing every 10s,
-//    causing duplicate state transitions and double-firing onStateChange.
+// ALIVE IMPACT: Presence detection decides when the AI goes silent (user left)
+// and when it wakes back up (user returned). Getting this wrong means either
+// a silent AI while the user is cooking, or an AI that keeps talking into
+// an empty kitchen. Both kill the "alive" feeling.
+//
+// Fixes applied:
+//  BUG-104: Auto-recovery from 'gone' state. Previously the user had to
+//           explicitly call onResumeCommand() (a UI tap) to come back.
+//           Now any motion signal OR voice trigger resets presence to 'active'.
+//           onFrameMotion() is now wired to FrameAnalyser signals in cooking-session.
+//  BUG-105: occupiedSince timestamp added. A user who taps "pause" and never
+//           resumes was permanently stuck at 'occupied', which blocked standby
+//           and left the AI awake forever. After 15 minutes of occupied state,
+//           auto-transition to 'gone' → standby activates normally.
+//  BUG-106: reset() now clears onStateChange handler. Prevents old session's
+//           callback from firing into a new session's React state.
+//  BUG-107: Converted to singleton. TriggerEngine, cooking-session, and
+//           StandbyOverlay were potentially creating separate instances with
+//           no shared state.
 
 import type { PresenceState } from '../types';
 
+const GONE_THRESHOLD_SECONDS     = 60;    // 60s of no motion → gone
+const TICK_INTERVAL_MS           = 10_000; // check every 10s
+const OCCUPIED_AUTO_GONE_MS      = 15 * 60_000; // BUG-105: 15min occupied → gone
+
 export class PresenceDetector {
-  private lastSeenAt = Date.now();
+  // BUG-107: singleton instance
+  private static instance: PresenceDetector | null = null;
+
+  private lastSeenAt    = Date.now();
+  private occupiedSince = 0;          // BUG-105: when 'occupied' began
   private currentState: PresenceState = 'active';
-  private tickInterval: NodeJS.Timeout | null = null;
+  private tickInterval: ReturnType<typeof setInterval> | null = null;
   private onStateChange: ((state: PresenceState) => void) | null = null;
+
+  private constructor() {}
+
+  // BUG-107: singleton accessor
+  static getInstance(): PresenceDetector {
+    if (!PresenceDetector.instance) {
+      PresenceDetector.instance = new PresenceDetector();
+    }
+    return PresenceDetector.instance;
+  }
 
   setHandler(fn: (state: PresenceState) => void): void {
     this.onStateChange = fn;
   }
 
-  // Exposed so cooking-session.tsx can read state on resume without
-  // waiting for the next state-change callback
   getState(): PresenceState {
     return this.currentState;
   }
 
   start(): void {
-    // Guard: clear any existing interval before starting a new one.
-    // Without this, remounts create duplicate tick loops.
     if (this.tickInterval) clearInterval(this.tickInterval);
-    this.tickInterval = setInterval(() => this.tick(), 10000);
+    this.lastSeenAt = Date.now();
+    this.tickInterval = setInterval(() => this.tick(), TICK_INTERVAL_MS);
   }
 
   stop(): void {
@@ -41,42 +68,72 @@ export class PresenceDetector {
     }
   }
 
-  // Called by FrameAnalyser when motion detected in frame
-  onFrameMotion(diff: number): void {
-    if (diff > 5) {
+  // BUG-104: onFrameMotion is now actually effective.
+  // FrameAnalyser motion signals (motion_started, motion_stopped) call this
+  // from cooking-session.tsx so presence updates on real cooking activity,
+  // not just voice commands.
+  onFrameMotion(diffMagnitude: number): void {
+    if (diffMagnitude > 5) {
       this.lastSeenAt = Date.now();
       if (this.currentState === 'gone') {
+        // BUG-104: motion while gone = user returned to kitchen
         this.setState('active');
       }
     }
   }
 
-  // Called by VoiceEngine when "pause" keyword detected
+  // BUG-104: called by VoiceEngine when any speech is detected.
+  // If the user speaks, they're obviously present.
+  onVoiceActivity(): void {
+    this.lastSeenAt = Date.now();
+    if (this.currentState === 'gone') {
+      this.setState('active');
+    }
+  }
+
   onPauseCommand(): void {
+    // BUG-105: record when occupied began so we can auto-transition later
+    this.occupiedSince = Date.now();
     this.setState('occupied');
   }
 
-  // Called by VoiceEngine when "I'm back" / "continue" detected
   onResumeCommand(): void {
-    this.lastSeenAt = Date.now();
+    this.lastSeenAt   = Date.now();
+    this.occupiedSince = 0;
     this.setState('active');
   }
 
   reset(): void {
-    this.lastSeenAt = Date.now();
-    this.currentState = 'active';
+    this.stop();
+    this.lastSeenAt    = Date.now();
+    this.occupiedSince = 0;
+    this.currentState  = 'active';
+    // BUG-106: clear the handler so old session callbacks don't fire
+    // Callers must re-register with setHandler() after reset.
+    this.onStateChange = null;
   }
 
   private tick(): void {
-    const secondsSinceSeen = (Date.now() - this.lastSeenAt) / 1000;
-    // Do not auto-transition to 'gone' if user deliberately paused.
-    // Without this guard, standing still for 60s after saying "pause"
-    // fires 'gone' and shows StandbyOverlay on top of the pause — two
-    // conflicting modes simultaneously.
+    const now = Date.now();
+
+    // BUG-105: occupied for too long → auto-transition to gone.
+    // This activates standby correctly even if the user never taps Resume.
     if (
-      secondsSinceSeen > 60 &&
+      this.currentState === 'occupied' &&
+      this.occupiedSince > 0 &&
+      (now - this.occupiedSince) > OCCUPIED_AUTO_GONE_MS
+    ) {
+      this.occupiedSince = 0;
+      this.setState('gone');
+      return;
+    }
+
+    const secondsSinceSeen = (now - this.lastSeenAt) / 1000;
+
+    if (
+      secondsSinceSeen > GONE_THRESHOLD_SECONDS &&
       this.currentState !== 'gone' &&
-      this.currentState !== 'occupied'
+      this.currentState !== 'occupied'  // occupied has its own timer above
     ) {
       this.setState('gone');
     }
