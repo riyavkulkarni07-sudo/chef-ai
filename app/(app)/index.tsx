@@ -27,13 +27,66 @@ const TEXT_DIMMER= 'rgba(255,255,255,0.3)';
 const ORANGE_BG  = 'rgba(255,138,61,0.12)';
 const ORANGE_BD  = 'rgba(255,138,61,0.25)';
 
-// ── Featured dishes ───────────────────────────────────────────────────────────
-const FEATURED = [
-  { id: 'butter_chicken',     dishId: 'butter_chicken',     label: 'Butter Chicken',           time: '35 min', cal: '480 cal', cuisine: 'Indian',    color: '#2a1200' },
-  { id: 'ramen',              dishId: 'ramen',              label: 'Tonkotsu Ramen',            time: '25 min', cal: '420 cal', cuisine: 'Japanese',  color: '#0a1a22' },
-  { id: 'risotto',            dishId: 'risotto',            label: 'Truffle Mushroom Risotto',  time: '35 min', cal: '380 cal', cuisine: 'Italian',   color: '#161008' },
-  { id: 'pad_thai',           dishId: 'pad_thai',           label: 'Pad Thai',                  time: '20 min', cal: '350 cal', cuisine: 'Thai',      color: '#0a1a0a' },
-];
+import { ALL_DISHES } from '../../src/data/dishCatalog';
+import type { Dish } from '../../src/types';
+
+// ── Category display labels ────────────────────────────────────────────────────
+const CAT_LABEL: Record<string, string> = {
+  indian: 'Indian', japanese: 'Japanese', italian: 'Italian', chinese: 'Chinese',
+  thai: 'Thai', mexican: 'Mexican', middle_eastern: 'Middle Eastern',
+  american: 'American', french: 'French', korean: 'Korean', mediterranean: 'Mediterranean',
+};
+
+// ── Category background colors (fallback when no image) ───────────────────────
+const CAT_COLOR: Record<string, string> = {
+  indian: '#2a1200', japanese: '#0a1a22', italian: '#161008', chinese: '#1a0e06',
+  thai: '#0a1a0a', mexican: '#1a0806', middle_eastern: '#140e06',
+  american: '#0e0a06', french: '#0e0e06', korean: '#0e060e', mediterranean: '#060e1a',
+};
+
+// ── Cal estimate by spice/category ────────────────────────────────────────────
+const CAL_MAP: Record<string, number> = {
+  indian: 480, japanese: 420, italian: 380, chinese: 400,
+  thai: 350, mexican: 460, middle_eastern: 390, american: 520,
+  french: 440, korean: 430, mediterranean: 360,
+};
+
+// ── Build a shaped dish entry from a real Dish ─────────────────────────────────
+function shapeDish(dish: Dish) {
+  const variant  = dish.variants[0];
+  const cat      = dish.category[0] ?? 'indian';
+  const timeNum  = variant?.time ?? 30;
+  const cal      = CAL_MAP[cat] ?? 400;
+  return {
+    id:      dish.id,
+    dishId:  dish.id,
+    label:   dish.name,
+    time:    `${timeNum} min`,
+    cal:     `${cal} cal`,
+    cuisine: CAT_LABEL[cat] ?? cat,
+    color:   CAT_COLOR[cat] ?? '#1a1a1a',
+    // keep original dish ref for filter logic
+    _dish:   dish,
+  };
+}
+
+// ── Seeded shuffle — deterministic per day, changes every day ─────────────────
+function seededShuffle<T>(arr: T[], seed: number): T[] {
+  const result = [...arr];
+  let s = seed;
+  for (let i = result.length - 1; i > 0; i--) {
+    s = (s * 1664525 + 1013904223) & 0xffffffff;
+    const j = Math.abs(s) % (i + 1);
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+// ── Build today's featured list (8 dishes, changes daily) ─────────────────────
+const TODAY_SEED = Math.floor(Date.now() / 86_400_000);
+const FEATURED = seededShuffle(ALL_DISHES, TODAY_SEED)
+  .slice(0, 8)
+  .map(shapeDish);
 
 const FILTERS = ['Quick Meals', 'Comfort Food', 'High Protein', 'Crispy Cravings', 'Indian Dhaba', 'Date Night', 'Beginner Friendly'];
 
@@ -229,10 +282,10 @@ export default function HomeScreen() {
     if (!activeFilter)                        return true;
     if (activeFilter === 'Quick Meals')       return parseInt(d.time) <= 25;
     if (activeFilter === 'High Protein')      return parseInt(d.cal) >= 420;
-    if (activeFilter === 'Indian Dhaba')      return d.cuisine === 'Indian';
-    if (activeFilter === 'Beginner Friendly') return d.time && parseInt(d.time) <= 30;
-    if (activeFilter === 'Comfort Food')      return ['Indian', 'Italian', 'American'].includes(d.cuisine);
-    if (activeFilter === 'Crispy Cravings')   return ['Japanese', 'Korean'].includes(d.cuisine);
+    if (activeFilter === 'Indian Dhaba')      return d._dish.category.includes('indian');
+    if (activeFilter === 'Beginner Friendly') return parseInt(d.time) <= 30;
+    if (activeFilter === 'Comfort Food')      return ['indian', 'italian', 'american'].some(c => d._dish.category.includes(c));
+    if (activeFilter === 'Crispy Cravings')   return ['japanese', 'korean'].some(c => d._dish.category.includes(c));
     if (activeFilter === 'Date Night')        return parseInt(d.cal) >= 380;
     return true;
   });
@@ -242,7 +295,7 @@ export default function HomeScreen() {
   }, [router]);
 
   return (
-    <View style={[styles.root, { paddingTop: insets.top }]}>
+    <View style={[styles.root, { paddingTop: 0 }]}>
       <StatusBar barStyle="light-content" backgroundColor={BG} />
 
       <ScrollView
@@ -330,7 +383,7 @@ const styles = StyleSheet.create({
   scrollContent: { paddingBottom: 32 },
 
   // Header
-  header:       { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 20, paddingBottom: 12 },
+  header:       { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 8, paddingBottom: 12 },
   greeting:     { fontSize: 24, fontWeight: '700', color: TEXT, letterSpacing: -0.5 },
   greetingSub:  { fontSize: 13, color: TEXT_DIM, marginTop: 3, fontWeight: '500' },
   avatarWrap:   { position: 'relative' },
@@ -339,8 +392,8 @@ const styles = StyleSheet.create({
   avatarText:   { color: ORANGE, fontWeight: '700', fontSize: 16 },
 
   // Search
-  searchBar:       { flexDirection: 'row', alignItems: 'center', marginHorizontal: 20, marginBottom: 8, backgroundColor: CARD, borderWidth: 1, borderColor: BORDER, borderRadius: 16, paddingHorizontal: 14, paddingVertical: 13, gap: 10, shadowColor: '#FF8A3D', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.18, shadowRadius: 12, elevation: 4 },
-  searchBarFocused:{ borderColor: ORANGE_BD },
+  searchBar:       { flexDirection: 'row', alignItems: 'center', marginHorizontal: 20, marginBottom: 8, backgroundColor: CARD, borderRadius: 16, paddingHorizontal: 14, paddingVertical: 13, gap: 10 },
+  searchBarFocused:{ backgroundColor: 'rgba(255,255,255,0.06)' },
   searchIcon:      { fontSize: 16, color: TEXT_DIMMER },
   searchPlaceholder:{ flex: 1, color: TEXT_DIMMER, fontSize: 14, fontWeight: '400' },
   searchFilter:    { width: 28, height: 28, borderRadius: 10, backgroundColor: 'rgba(255,255,255,0.05)', alignItems: 'center', justifyContent: 'center' },
@@ -363,17 +416,17 @@ const styles = StyleSheet.create({
 
   // Chef's Choice
   chefsChoiceLabel:    { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 10 },
-  chefsChoiceLabelText:{ fontSize: 11, fontWeight: '700', color: 'rgba(255,138,61,0.75)', letterSpacing: 2.5, textTransform: 'uppercase' },
+  chefsChoiceLabelText:{ fontSize: 13, fontWeight: '700', color: 'rgba(255,138,61,0.75)', letterSpacing: 2.5, textTransform: 'uppercase' },
   sparkleOrb:          { width: 20, height: 20, borderRadius: 10, backgroundColor: ORANGE_BG, borderWidth: 1, borderColor: ORANGE_BD, alignItems: 'center', justifyContent: 'center' },
   heroCard:            { borderRadius: 24, overflow: 'hidden', minHeight: 190 },
   heroCardImage:       { ...StyleSheet.absoluteFillObject, borderRadius: 24 },
   heroCardBg:          { ...StyleSheet.absoluteFillObject, backgroundColor: '#3a1800' },
-  heroCardOverlay:     { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(14,15,18,0.35)' },
-  heroCardGradBottom:  { position: 'absolute', bottom: 0, left: 0, right: 0, height: 100, backgroundColor: 'rgba(14,15,18,0.72)' },
+  heroCardOverlay:     { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(14,15,18,0.25)' },
+  heroCardGradBottom:  { position: 'absolute', bottom: 0, left: 0, right: 0, height: 70, backgroundColor: 'rgba(14,15,18,0.55)' },
   heroCardWarmGlow:    { position: 'absolute', top: -20, left: -20, width: 150, height: 150, borderRadius: 75, backgroundColor: 'rgba(255,138,61,0.08)' },
-  heroCardContent:     { padding: 20, paddingTop: 80 },
-  heroCardTitle:       { fontSize: 28, fontWeight: '800', color: TEXT, letterSpacing: -0.5, marginBottom: 6 },
-  heroCardSub:         { fontSize: 14, color: TEXT_DIM, lineHeight: 20, marginBottom: 14 },
+  heroCardContent:     { position: 'absolute', bottom: 0, left: 0, right: 0, padding: 12 },
+  heroCardTitle:       { fontSize: 18, fontWeight: '800', color: TEXT, letterSpacing: -0.5, marginBottom: 2 },
+  heroCardSub:         { fontSize: 11, color: TEXT_DIM, lineHeight: 16, marginBottom: 6 },
   heroCardMeta:        { flexDirection: 'row', gap: 8 },
   heroPillOrange:      { backgroundColor: 'rgba(255,138,61,0.18)', borderWidth: 1, borderColor: 'rgba(255,138,61,0.25)', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 5 },
   heroPillOrangeText:  { color: ORANGE, fontSize: 12, fontWeight: '600' },
@@ -390,13 +443,13 @@ const styles = StyleSheet.create({
   // Recipe cards
   recipeList: { gap: 14 },
   recipeCard: { borderRadius: 20, overflow: 'hidden', height: 220 },
-  recipeCardOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(14,15,18,0.42)' },
-  recipeCardGradBottom: { position: 'absolute', bottom: 0, left: 0, right: 0, height: 90, backgroundColor: 'rgba(14,15,18,0.72)' },
+  recipeCardOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(14,15,18,0.32)' },
+  recipeCardGradBottom: { position: 'absolute', bottom: 0, left: 0, right: 0, height: 65, backgroundColor: 'rgba(14,15,18,0.55)' },
   cuisineBadge:     { position: 'absolute', top: 14, left: 14, backgroundColor: 'rgba(255,255,255,0.09)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.09)', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 4 },
   cuisineBadgeText: { color: 'rgba(255,255,255,0.7)', fontSize: 11, fontWeight: '600' },
-  recipeCardBottom: { position: 'absolute', bottom: 0, left: 0, right: 0, padding: 18 },
-  recipeCardTitle:  { fontSize: 20, fontWeight: '800', color: TEXT, letterSpacing: -0.3, marginBottom: 8 },
-  recipeCardMeta:   { flexDirection: 'row', gap: 16 },
+  recipeCardBottom: { position: 'absolute', bottom: 0, left: 0, right: 0, padding: 10, paddingHorizontal: 14 },
+  recipeCardTitle:  { fontSize: 17, fontWeight: '800', color: TEXT, letterSpacing: -0.3, marginBottom: 4 },
+  recipeCardMeta:   { flexDirection: 'row', gap: 12 },
   recipeCardMetaItem:{ flexDirection: 'row', alignItems: 'center' },
   recipeMetaText:   { color: TEXT_DIM, fontSize: 12, fontWeight: '500' },
 });

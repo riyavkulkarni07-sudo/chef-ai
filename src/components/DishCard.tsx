@@ -128,13 +128,6 @@ export default function DishCard({
           <Text style={styles.metaText}>⏱ {variant.time} min</Text>
           <Text style={styles.metaDot}>·</Text>
           <Text style={styles.metaText}>{variant.difficulty}</Text>
-          {/* BUG-133: guard against cost_level === 0 or undefined */}
-          {dish.cost_level && dish.cost_level > 0 && (
-            <>
-              <Text style={styles.metaDot}>·</Text>
-              <Text style={styles.metaText}>{'₹'.repeat(dish.cost_level)}</Text>
-            </>
-          )}
         </View>
         {variant.tagline?.trim() ? (
           <Text style={styles.tagline} numberOfLines={1}>{variant.tagline}</Text>
@@ -177,8 +170,8 @@ const styles = StyleSheet.create({
   cardWide:    { width: '100%', height: 220, marginBottom: 12 },
   cardCompact: { flex: 1, height: 180, marginBottom: 8 },
   bg:          { flex: 1, justifyContent: 'space-between' },
-  overlay:     { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.35)', borderRadius: 14 },
-  cardGradBottom: { position: 'absolute', bottom: 0, left: 0, right: 0, height: '55%', backgroundColor: 'rgba(0,0,0,0.52)', borderBottomLeftRadius: 14, borderBottomRightRadius: 14 },
+  overlay:     { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.22)', borderRadius: 14 },
+  cardGradBottom: { position: 'absolute', bottom: 0, left: 0, right: 0, height: '42%', backgroundColor: 'rgba(0,0,0,0.42)', borderBottomLeftRadius: 14, borderBottomRightRadius: 14 },
   cardWarmGlow:   { position: 'absolute', top: -15, left: -15, width: 90, height: 90, borderRadius: 45, backgroundColor: 'rgba(255,138,61,0.06)' },
   shimmer:     { ...StyleSheet.absoluteFillObject, backgroundColor: '#1e1e1e', borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
   topRow:      { flexDirection: 'row', flexWrap: 'wrap', gap: 6, padding: 12 },
@@ -187,8 +180,8 @@ const styles = StyleSheet.create({
   vegBadge:    { borderColor: 'rgba(34,197,94,0.4)', backgroundColor: 'rgba(34,197,94,0.15)' },
   vegBadgeText:{ color: '#4ade80' },
   spiceBadge:  { backgroundColor: 'rgba(239,68,68,0.15)', borderColor: 'rgba(239,68,68,0.3)' },
-  info:        { padding: 14 },
-  name:        { color: '#fff', fontSize: 18, fontWeight: '700', letterSpacing: -0.3, marginBottom: 4 },
+  info:        { padding: 10, paddingTop: 8 },
+  name:        { color: '#fff', fontSize: 18, fontWeight: '700', letterSpacing: -0.3, marginBottom: 2 },
   meta:        { flexDirection: 'row', alignItems: 'center', gap: 4 },
   metaText:    { color: '#ccc', fontSize: 11, fontWeight: '500' },
   metaDot:     { color: '#555', fontSize: 11 },

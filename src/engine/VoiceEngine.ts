@@ -212,7 +212,7 @@ export class VoiceEngine {
     let meteringInterval: ReturnType<typeof setInterval> | null = null;
 
     try {
-      await Audio.setAudioModeAsync({ allowsRecordingIOS: true });
+      await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true, staysActiveInBackground: true, shouldDuckAndroid: true, playThroughEarpieceAndroid: false });
 
       const { recording } = await Audio.Recording.createAsync({
         ...Audio.RecordingOptionsPresets.HIGH_QUALITY,
@@ -310,7 +310,7 @@ export class VoiceEngine {
         await this.activeRecording.stopAndUnloadAsync().catch(() => {});
         this.activeRecording = null;
       }
-      await Audio.setAudioModeAsync({ allowsRecordingIOS: false }).catch(() => {});
+      await Audio.setAudioModeAsync({ allowsRecordingIOS: false, playsInSilentModeIOS: true, staysActiveInBackground: true, shouldDuckAndroid: false, playThroughEarpieceAndroid: false }).catch(() => {});
       this.isRecording     = false;
       this.onMicStateChange?.(false);
       this.onAudioLevel?.(0);
@@ -418,7 +418,7 @@ export class VoiceEngine {
       rec.stopAndUnloadAsync().catch(() => {});
     }
 
-    Audio.setAudioModeAsync({ allowsRecordingIOS: false }).catch(() => {});
+    Audio.setAudioModeAsync({ allowsRecordingIOS: false, playsInSilentModeIOS: true, staysActiveInBackground: true, shouldDuckAndroid: false, playThroughEarpieceAndroid: false }).catch(() => {});
     this.ttsService?.restoreFromRecording().catch(() => {});
   }
 }

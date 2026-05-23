@@ -107,7 +107,7 @@ export class TTSService {
   init(triggerEngine: TriggerEngine, userToken: string): void {
     this.triggerEngine = triggerEngine;
     this.userToken     = userToken;
-    Audio.setAudioModeAsync({ allowsRecordingIOS: false, playsInSilentModeIOS: true, staysActiveInBackground: true })
+    Audio.setAudioModeAsync({ allowsRecordingIOS: false, playsInSilentModeIOS: true, staysActiveInBackground: true, shouldDuckAndroid: false, playThroughEarpieceAndroid: false })
       .catch(err => console.warn('[TTSService] setAudioModeAsync:', err));
   }
 
@@ -131,12 +131,12 @@ export class TTSService {
     this.queue     = [];
     this.isPlaying = false;
     this.onSpeakingChange?.(false);
-    await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true, staysActiveInBackground: true })
+    await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true, staysActiveInBackground: true, shouldDuckAndroid: true, playThroughEarpieceAndroid: false })
       .catch(err => console.warn('[TTSService] prepareForRecording:', err));
   }
 
   async restoreFromRecording(): Promise<void> {
-    await Audio.setAudioModeAsync({ allowsRecordingIOS: false, playsInSilentModeIOS: true, staysActiveInBackground: true })
+    await Audio.setAudioModeAsync({ allowsRecordingIOS: false, playsInSilentModeIOS: true, staysActiveInBackground: true, shouldDuckAndroid: false, playThroughEarpieceAndroid: false })
       .catch(err => console.warn('[TTSService] restoreFromRecording:', err));
   }
 

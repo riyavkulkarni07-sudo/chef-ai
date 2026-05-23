@@ -34,7 +34,7 @@ module.exports = {
     newArchEnabled: false,
     splash: {
       image:           './assets/splash.png',
-      resizeMode:      'contain',
+      resizeMode:      'cover',
       backgroundColor: '#0a0a0a',
     },
     ios: {
@@ -85,7 +85,7 @@ module.exports = {
         'expo-build-properties',
         {
           ios:     { deploymentTarget: '15.1' },
-          android: { compileSdkVersion: 35, targetSdkVersion: 35 },
+          android: { compileSdkVersion: 34, targetSdkVersion: 34 },
         },
       ],
       [

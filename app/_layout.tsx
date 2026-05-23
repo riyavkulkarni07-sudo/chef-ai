@@ -2,42 +2,84 @@
 // Root layout. Handles auth state, RevenueCat, routing.
 //
 // Fixes applied:
-//  BUG-169: needsConsent now reads from userStore.profile.consent_given (DB truth)
-//           instead of session.user.user_metadata.consent_given (JWT, never updated).
-//           Added a profile-load guard: if session exists but profile hasn't arrived
-//           yet, the route guard waits rather than assuming consent is needed.
-//  BUG-173: profile select now lists explicit columns instead of SELECT * to
-//           reduce payload on the auth bootstrap path.
-//  BUG-174: clearProfile/clearUserId/clearAccessToken combined into a single
-//           Zustand action call to prevent the three-render race between them.
-//           (Requires adding clearUser() action to userStore — see userStore.ts)
+//  BUG-169: needsConsent reads from userStore.profile.consent_given (DB truth).
+//  BUG-173: profile select lists explicit columns.
+//  BUG-174: clearProfile/clearUserId/clearAccessToken race fix.
+//  ONBOARDING: pre-auth onboarding gate (screens 1–4) before auth.
+//  PREFS FLUSH: onboarding dietary prefs written to user_profiles.dietary_needs
+//               after the first profile load post-login.
+//  ONBOARDING5: post-consent paywall onboarding gate (screen 5).
+//               Shown once after consent; sets ONBOARDING5_KEY when dismissed.
+//  NAME CACHE: user_metadata.full_name cached to AsyncStorage on every SIGNED_IN
+//              so onboarding-paywall can greet the user by name immediately.
 
 import React, { useEffect, useRef, useState } from 'react';
 import { View, ActivityIndicator, StyleSheet, Platform } from 'react-native';
 import { Slot, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import Purchases from 'react-native-purchases';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../src/services/supabase';
 import { useUserStore } from '../src/stores/userStore';
+import { ONBOARDING_KEY, ONBOARDING_PREFS_KEY, buildDietaryString } from './onboarding';
+import { ONBOARDING5_KEY, USER_NAME_KEY } from './onboarding-paywall';
+import type { OnboardingPrefs } from './onboarding';
 import type { Session } from '@supabase/supabase-js';
 import type { UserProfile } from '../src/types';
 
 const REVENUECAT_IOS_KEY     = process.env.EXPO_PUBLIC_REVENUECAT_IOS_KEY     ?? '';
 const REVENUECAT_ANDROID_KEY = process.env.EXPO_PUBLIC_REVENUECAT_ANDROID_KEY ?? '';
 
-// Profile fetch on sign-in events AND when user metadata updates (e.g. after consent).
-// BUG-190: USER_UPDATED added — consent.tsx calls supabase.auth.updateUser() which
-// triggers USER_UPDATED. Without it, the profile in the store stayed stale after
-// consent was given, keeping needsConsent = true and the user stuck on consent screen.
 const PROFILE_FETCH_EVENTS = new Set(['SIGNED_IN', 'INITIAL_SESSION', 'USER_UPDATED']);
 
-// BUG-173: explicit column list instead of SELECT * — reduces auth bootstrap payload
 const PROFILE_COLUMNS = [
   'id', 'skill_level', 'consent_given', 'consent_given_at',
   'analytics_enabled', 'transcript_logging_enabled', 'age_verified',
   'dietary_needs', 'cuisine_preferences', 'talkativeness',
   'alert_sensitivity', 'sessions_completed', 'common_corrections', 'created_at',
 ].join(', ');
+
+/**
+ * Flushes pending onboarding dietary prefs (from screen 4) into
+ * user_profiles.dietary_needs the first time the profile loads after login.
+ * Never overwrites prefs the user set later via Settings.
+ */
+async function flushOnboardingPrefs(userId: string, currentDietaryNeeds: string): Promise<string | null> {
+  try {
+    const raw = await AsyncStorage.getItem(ONBOARDING_PREFS_KEY);
+    if (!raw) return null;
+
+    const alreadyHasPrefs = currentDietaryNeeds && currentDietaryNeeds !== 'any';
+    if (alreadyHasPrefs) {
+      await AsyncStorage.removeItem(ONBOARDING_PREFS_KEY);
+      return null;
+    }
+
+    const prefs: OnboardingPrefs = JSON.parse(raw);
+    const dietary_needs = buildDietaryString(prefs);
+    if (!dietary_needs) {
+      await AsyncStorage.removeItem(ONBOARDING_PREFS_KEY);
+      return null;
+    }
+
+    const { error } = await supabase
+      .from('user_profiles')
+      .update({ dietary_needs })
+      .eq('id', userId);
+
+    if (error) {
+      console.warn('[onboarding prefs] Supabase write failed:', error.message);
+      return null;
+    }
+
+    await AsyncStorage.removeItem(ONBOARDING_PREFS_KEY);
+    console.log('[onboarding prefs] flushed dietary_needs:', dietary_needs);
+    return dietary_needs;
+  } catch (err) {
+    console.warn('[onboarding prefs] flush error:', err);
+    return null;
+  }
+}
 
 export default function RootLayout() {
   const router   = useRouter();
@@ -47,31 +89,37 @@ export default function RootLayout() {
     setAccessToken, clearAccessToken,
     setUserId, clearUserId,
     setEmail, clearEmail,
+    updateProfile,
   } = useUserStore();
 
-  const [session,      setSession]      = useState<Session | null | undefined>(undefined);
-  const [bootstrapped, setBootstrapped] = useState(false);
+  const [session,          setSession]          = useState<Session | null | undefined>(undefined);
+  const [bootstrapped,     setBootstrapped]      = useState(false);
+  const [onboardingDone,   setOnboardingDone]    = useState<boolean | undefined>(undefined);
+  const [onboarding5Done,  setOnboarding5Done]   = useState<boolean | undefined>(undefined);
 
   const rcInitialisedRef = useRef(false);
 
   useEffect(() => {
-    // 1. Configure RevenueCat first — before auth subscriber can fire
+    // 1. Configure RevenueCat
     const rcKey = Platform.OS === 'ios' ? REVENUECAT_IOS_KEY : REVENUECAT_ANDROID_KEY;
     if (rcKey) {
-      try {
-        Purchases.configure({ apiKey: rcKey });
-      } catch (err) {
-        console.warn('RevenueCat configure failed:', err);
-      }
+      try { Purchases.configure({ apiKey: rcKey }); }
+      catch (err) { console.warn('RevenueCat configure failed:', err); }
     } else {
       console.warn('RevenueCat: API key missing');
     }
 
-    // 2. Read initial session — only place in the app that calls getSession()
-    supabase.auth.getSession().then(({ data: { session: s } }) => {
+    // 2. Bootstrap: read session + both onboarding flags in parallel
+    Promise.all([
+      supabase.auth.getSession(),
+      AsyncStorage.getItem(ONBOARDING_KEY),
+      AsyncStorage.getItem(ONBOARDING5_KEY),
+    ]).then(([{ data: { session: s } }, onboardingVal, onboarding5Val]) => {
       setSession(s);
       if (s?.access_token) setAccessToken(s.access_token);
       if (s?.user?.id)     setUserId(s.user.id);
+      setOnboardingDone(onboardingVal   === '1');
+      setOnboarding5Done(onboarding5Val === '1');
       setBootstrapped(true);
     });
 
@@ -85,6 +133,13 @@ export default function RootLayout() {
           setUserId(s.user.id);
           if (s.user.email) setEmail(s.user.email);
 
+          // NAME CACHE: store full_name from user_metadata so onboarding-paywall
+          // can greet by name without waiting for a DB round-trip
+          const fullName = s.user.user_metadata?.full_name as string | undefined;
+          if (fullName) {
+            AsyncStorage.setItem(USER_NAME_KEY, fullName).catch(() => {});
+          }
+
           if (PROFILE_FETCH_EVENTS.has(event)) {
             const fetchingForUserId = s.user.id;
             const { data: profile } = await supabase
@@ -93,14 +148,21 @@ export default function RootLayout() {
               .eq('id', fetchingForUserId)
               .single();
 
-            // Stale guard: discard if user signed out while fetch was in flight
             const currentUserId = useUserStore.getState().userId;
             if (profile && currentUserId === fetchingForUserId) {
               setProfile(profile as UserProfile);
+
+              // PREFS FLUSH: push pending onboarding dietary prefs into DB
+              const flushed = await flushOnboardingPrefs(
+                fetchingForUserId,
+                (profile as UserProfile).dietary_needs ?? '',
+              );
+              if (flushed) {
+                updateProfile({ dietary_needs: flushed });
+              }
             }
           }
 
-          // RevenueCat login — SDK is guaranteed configured by this point
           if (!rcInitialisedRef.current) {
             try {
               await Purchases.logIn(s.user.id);
@@ -111,8 +173,6 @@ export default function RootLayout() {
           }
 
         } else {
-          // Signed out — clear all identity state
-          // BUG-174: ideally these are one atomic action in userStore
           clearAccessToken();
           clearUserId();
           clearEmail();
@@ -132,36 +192,52 @@ export default function RootLayout() {
   useEffect(() => {
     if (!bootstrapped) return;
 
-    const inAuthGroup = segments[0] === '(auth)';
-    const inAppGroup  = segments[0] === '(app)';
+    const inAuthGroup        = segments[0] === '(auth)';
+    const inAppGroup         = segments[0] === '(app)';
+    const inOnboarding       = segments[0] === 'onboarding';
+    const inOnboardingPaywall= segments[0] === 'onboarding-paywall';
 
+    // GATE 1 — Pre-auth onboarding (screens 1–4)
+    // Highest priority: show before auth on first install.
+    if (!onboardingDone) {
+      if (!inOnboarding) router.replace('/onboarding');
+      return;
+    }
+
+    // GATE 2 — Auth
     if (!session && !inAuthGroup) {
       router.replace('/(auth)/login');
       return;
     }
 
-    if (session && !inAppGroup) {
-      // BUG-169 FIX: read consent_given from the DB profile loaded into userStore,
-      // NOT from session.user.user_metadata.consent_given.
-      //
-      // The JWT user_metadata.consent_given is set to false at signup and never
-      // updated again — so the old code always sent users to the consent screen.
-      //
-      // The profile is loaded asynchronously in the SIGNED_IN handler above.
-      // If it hasn't arrived yet, don't redirect — wait for the next render
-      // when setProfile() fires and triggers this effect again.
+    // GATE 3 — Post-auth routing (consent → paywall → app)
+    // Skip if already on the paywall onboarding screen (don't interrupt it).
+    if (session && !inAppGroup && !inOnboardingPaywall) {
+      // BUG-169: read consent from DB profile, not JWT metadata
       const profile = useUserStore.getState().profile;
 
       if (!profile) {
-        // Profile still loading. Don't redirect yet.
-        // The profile load will trigger a re-render which re-runs this guard.
+        // Profile still loading — wait for setProfile() to re-trigger this effect
         return;
       }
 
-      const needsConsent = !profile.consent_given;
-      router.replace(needsConsent ? '/(auth)/consent' : '/(app)/');
+      if (!profile.consent_given) {
+        // Needs consent — stay in auth group; don't redirect if already there
+        if (!inAuthGroup) router.replace('/(auth)/consent');
+        return;
+      }
+
+      // GATE 4 — Post-consent paywall onboarding (screen 5)
+      // Shown once after consent is given, before the main app.
+      if (!onboarding5Done) {
+        router.replace('/onboarding-paywall');
+        return;
+      }
+
+      // All gates cleared → main app
+      router.replace('/(app)/');
     }
-  }, [bootstrapped, session, segments]);
+  }, [bootstrapped, session, segments, onboardingDone, onboarding5Done]);
 
   if (!bootstrapped) {
     return (

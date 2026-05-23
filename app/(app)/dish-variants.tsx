@@ -18,7 +18,7 @@ import dishImageMap from '../../src/data/dishImages.json';
 import type { Dish, DishVariant } from '../../src/types';
 
 const { height: SCREEN_H } = Dimensions.get('window');
-const HERO_H = Math.round(SCREEN_H * 0.42);
+const HERO_H = Math.round(SCREEN_H * 0.33);
 
 const BG        = '#0E0F12';
 const ORANGE    = '#FF8A3D';
@@ -133,7 +133,7 @@ function VariantCard({ variant, selected, onPress }: {
         onPressIn={() => Animated.spring(scale, { toValue: 0.97, useNativeDriver: true, speed: 50 }).start()}
         onPressOut={() => Animated.spring(scale, { toValue: 1, useNativeDriver: true, speed: 50 }).start()}
       >
-        {selected && <View style={s.variantAccent} />}
+        {selected && <View style={s.variantAccentDot} />}
         <View style={s.variantTop}>
           <View style={{ flex: 1 }}>
             <Text style={[s.variantLabel, selected && s.variantLabelOn]}>{variant.label}</Text>
@@ -417,8 +417,8 @@ const s = StyleSheet.create({
   // Hero
   hero:       { position: 'relative', overflow: 'hidden' },
   heroFade:   {
-    position: 'absolute', bottom: 0, left: 0, right: 0, height: 120,
-    backgroundColor: 'rgba(14,15,18,0.82)',
+    position: 'absolute', bottom: 0, left: 0, right: 0, height: 0,
+    backgroundColor: 'transparent',
   },
   heroOverlayTop: {
     position: 'absolute', top: 0, left: 0, right: 0, height: '38%',
@@ -450,9 +450,9 @@ const s = StyleSheet.create({
 
   // Variants
   variantsList:    { gap: 10, marginBottom: 20 },
-  variantCard:     { backgroundColor: CARD, borderRadius: 18, borderWidth: 1, borderColor: BORDER, padding: 16, overflow: 'hidden' },
-  variantCardOn:   { backgroundColor: ORANGE_BG, borderColor: ORANGE_BD, shadowColor: '#FF8A3D', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.15, shadowRadius: 12, elevation: 3 },
-  variantAccent:   { position: 'absolute', top: 0, left: 0, bottom: 0, width: 3, backgroundColor: ORANGE, borderTopLeftRadius: 18, borderBottomLeftRadius: 18 },
+  variantCard:     { backgroundColor: CARD, borderRadius: 18, borderWidth: 0, padding: 16, overflow: 'hidden' },
+  variantCardOn:   { backgroundColor: ORANGE_BG, borderWidth: 0 },
+  variantAccentDot:{ width: 0, height: 0 },
   variantTop:      { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 6 },
   variantLabel:    { fontSize: 16, fontWeight: '700', color: 'rgba(255,255,255,0.65)' },
   variantLabelOn:  { color: TEXT },

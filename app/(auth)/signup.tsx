@@ -2,14 +2,11 @@
 // Email + password signup with age gate (must be 13+).
 //
 // Fixes applied:
-//  BUG-185: validate() returns { email, age } on success instead of null,
-//           eliminating the re-computation of trimmedEmail and age in handleSignup.
-//           Previously both were computed twice — once in validate(), once after.
-//  BUG-186: data.session === null with identities.length === 0 = email already
-//           registered. Previously showed "Check your email" for this case.
-//           Now shows "Account exists — sign in instead" with a navigation option.
-//  BUG-187: password complexity check added. "12345678" passes length but
-//           is rejected with a soft warning if it has no letters.
+//  BUG-185: validate() returns { email, age } on success instead of null.
+//  BUG-186: email-already-registered detection.
+//  BUG-187: password complexity check.
+//  NAME: First name field added. Stored in supabase auth user_metadata.full_name
+//        AND in AsyncStorage so onboarding screen 5 can greet the user by name.
 
 import React, { useState, useCallback } from 'react';
 import {
@@ -18,39 +15,39 @@ import {
   ScrollView,
 } from 'react-native';
 import { useRouter } from 'expo-router';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../../src/services/supabase';
+import { USER_NAME_KEY } from '../onboarding-paywall';
 
 export default function SignupScreen() {
   const router = useRouter();
+  const [firstName, setFirstName] = useState('');
   const [email,     setEmail]     = useState('');
   const [password,  setPassword]  = useState('');
   const [confirm,   setConfirm]   = useState('');
   const [birthYear, setBirthYear] = useState('');
   const [loading,   setLoading]   = useState(false);
 
-  // BUG-185: returns validated values on success, error string on failure.
-  // Eliminates double-computation of trimmedEmail and age in handleSignup.
-  const validate = useCallback((): { email: string; age: number } | string => {
+  const validate = useCallback((): { email: string; age: number; name: string } | string => {
+    const trimmedName  = firstName.trim();
     const trimmedEmail = email.trim().toLowerCase();
+
+    if (!trimmedName)                                       return 'Please enter your first name.';
     if (!trimmedEmail)                                      return 'Email is required.';
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) return 'Enter a valid email address.';
     if (password.length < 8)                               return 'Password must be at least 8 characters.';
     if (password !== confirm)                              return 'Passwords do not match.';
-
-    // BUG-187: require at least one letter — rejects "12345678" style passwords
     if (!/[a-zA-Z]/.test(password)) {
       return 'Password must contain at least one letter (not just numbers).';
     }
-
     const year = parseInt(birthYear, 10);
     if (!birthYear || isNaN(year)) return 'Enter your birth year (e.g. 2005).';
     const age = new Date().getFullYear() - year;
     if (age < 13)  return 'You must be at least 13 years old to use ChefAI.';
     if (age > 120) return 'Enter a valid birth year.';
 
-    // BUG-185: return computed values so handleSignup doesn't recompute them
-    return { email: trimmedEmail, age };
-  }, [email, password, confirm, birthYear]);
+    return { email: trimmedEmail, age, name: trimmedName };
+  }, [firstName, email, password, confirm, birthYear]);
 
   const handleSignup = useCallback(async () => {
     const result = validate();
@@ -59,8 +56,7 @@ export default function SignupScreen() {
       return;
     }
 
-    // BUG-185: use the values returned from validate() directly
-    const { email: trimmedEmail, age } = result;
+    const { email: trimmedEmail, age, name } = result;
 
     setLoading(true);
     try {
@@ -69,6 +65,7 @@ export default function SignupScreen() {
         password,
         options: {
           data: {
+            full_name:     name,      // NAME: stored in user_metadata for later reads
             age_verified:  age >= 13,
             consent_given: false,
           },
@@ -80,10 +77,7 @@ export default function SignupScreen() {
         return;
       }
 
-      // BUG-186: detect "email already registered" case.
-      // Supabase returns data.user but with empty identities array when the
-      // email is already taken (to prevent email enumeration). We show a
-      // specific message instead of "Check your email" which is misleading.
+      // BUG-186: detect email-already-registered
       if (data.user && (data.user.identities?.length ?? 0) === 0) {
         Alert.alert(
           'Account already exists',
@@ -105,13 +99,16 @@ export default function SignupScreen() {
         return;
       }
 
-      // Root layout's onAuthStateChange fires and routes to /(auth)/consent
+      // NAME: cache locally so onboarding screen 5 can greet by name immediately
+      await AsyncStorage.setItem(USER_NAME_KEY, name);
+
+      // Root layout's onAuthStateChange handles routing to consent → onboarding-paywall
     } catch {
       Alert.alert('Sign up failed', 'Check your connection and try again.');
     } finally {
       setLoading(false);
     }
-  }, [email, password, confirm, birthYear, validate, router]);
+  }, [email, password, confirm, birthYear, firstName, validate, router]);
 
   return (
     <KeyboardAvoidingView
@@ -129,6 +126,21 @@ export default function SignupScreen() {
         </View>
 
         <View style={styles.form}>
+          {/* NAME FIELD */}
+          <View style={styles.fieldGroup}>
+            <Text style={styles.label}>First name</Text>
+            <TextInput
+              style={styles.input}
+              value={firstName}
+              onChangeText={setFirstName}
+              placeholder="e.g. Ananya"
+              placeholderTextColor="#444"
+              autoCapitalize="words"
+              autoCorrect={false}
+              returnKeyType="next"
+            />
+          </View>
+
           <View style={styles.fieldGroup}>
             <Text style={styles.label}>Email</Text>
             <TextInput
@@ -212,8 +224,8 @@ export default function SignupScreen() {
 
 const styles = StyleSheet.create({
   container:         { flex: 1, backgroundColor: '#0f0f0f' },
-  content:           { flexGrow: 1, paddingTop: 80, padding: 24 },
-  header:            { alignItems: 'center', marginBottom: 36 },
+  content:           { flexGrow: 1, paddingTop: 60, padding: 24 },
+  header:            { alignItems: 'center', marginBottom: 32 },
   logo:              { fontSize: 44, marginBottom: 10 },
   title:             { fontSize: 26, fontWeight: '700', color: '#fff', marginBottom: 4 },
   subtitle:          { fontSize: 14, color: '#666' },

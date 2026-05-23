@@ -555,7 +555,7 @@ const styles = StyleSheet.create({
   ingRow:       { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: CARD, borderRadius: 16, borderWidth: 1, borderColor: BORDER, paddingHorizontal: 14, paddingVertical: 12 },
   ingRowHave:   { borderColor: 'rgba(80,200,120,0.12)' },
   ingRowMissing:{ backgroundColor: 'rgba(160,80,255,0.05)', borderColor: 'rgba(160,80,255,0.2)' },
-  ingRowSub:    { backgroundColor: ORANGE_BG, borderColor: ORANGE_BD, shadowColor: '#FF8A3D', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.1, shadowRadius: 8, elevation: 1 },
+  ingRowSub:    { backgroundColor: ORANGE_BG, borderColor: 'transparent', shadowColor: '#FF8A3D', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.1, shadowRadius: 8, elevation: 1 },
   statusMark:   { width: 24, height: 24, borderRadius: 12, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
   ingName:      { fontSize: 14, fontWeight: '600', color: 'rgba(255,255,255,0.5)' },
   ingSubNote:   { fontSize: 11, color: TEXT_DIM, marginTop: 2 },
@@ -570,7 +570,7 @@ const styles = StyleSheet.create({
   equipChipText:   { color: DIM3, fontSize: 13, fontWeight: '500' },
   equipChipTextOn: { color: ORANGE },
 
-  aiCard:       { backgroundColor: 'rgba(255,138,61,0.05)', borderColor: 'rgba(255,138,61,0.12)', shadowColor: '#FF8A3D', shadowOffset: { width: 0, height: 0 }, shadowOpacity: 0.08, shadowRadius: 16, elevation: 2 },
+  aiCard:       { backgroundColor: 'rgba(255,138,61,0.05)', borderColor: 'transparent' },
   aiCardHeader: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12 },
   aiCardTitle:  { color: ORANGE, fontSize: 14, fontWeight: '700' },
   sparkle:      { width: 22, height: 22, borderRadius: 11, backgroundColor: ORANGE_BG, borderWidth: 1, borderColor: 'rgba(255,138,61,0.25)', alignItems: 'center', justifyContent: 'center' },
