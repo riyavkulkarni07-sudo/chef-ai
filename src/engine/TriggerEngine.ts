@@ -364,8 +364,22 @@ export class TriggerEngine {
 
   // ── Voice ──────────────────────────────────────────────────────────────────
 
+  // FIX-5: Only attach a camera frame when the transcript is actually about
+  // something visual. Non-visual questions ("how much salt?", "how long left?")
+  // don't benefit from a 160×120 frame and burn 800-1200 vision tokens for nothing.
+  private static isVisualQuestion(transcript: string): boolean {
+    return /\b(burnt|burned|burning|look|looks|colour|color|done|ready|brown|dark|light|flip|char|crispy|golden|raw|pink|black|smoking|bubbling|sizzl|foam|crust|texture|right|supposed to look|see|check|show)\b/i
+      .test(transcript);
+  }
+
   async enqueueVoice(transcript: string, priority: 'emergency' | 'user' = 'user'): Promise<void> {
-    const frame = await FrameAnalyser.getInstance().captureFrame();
+    // FIX-5: only capture frame for visual questions — saves 800-1200 tokens on
+    // non-visual questions like "how long left?" or "how much salt do I add?"
+    const needsFrame = priority === 'emergency' || TriggerEngine.isVisualQuestion(transcript);
+    const frame = needsFrame ? await FrameAnalyser.getInstance().captureFrame() : null;
+    if (!needsFrame) {
+      console.log('[TriggerEngine] skipping frame (non-visual voice Q):', transcript.slice(0, 40));
+    }
     this.enqueueExempt({
       type: 'voice',
       priority,

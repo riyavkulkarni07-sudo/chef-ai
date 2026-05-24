@@ -44,6 +44,7 @@ import {
 import { TriggerEngine } from './TriggerEngine';
 import { ResponsePolicyEngine } from './ResponsePolicyEngine';
 import { CookingStateEngine } from './CookingStateEngine';
+import { ReflexEngine } from './ReflexEngine';
 import { PresenceDetector } from './PresenceDetector';
 import type { TTSService } from '../services/tts';
 import { callSTTEdgeFunction } from '../services/tts';
@@ -369,6 +370,26 @@ export class VoiceEngine {
     }
 
     const priority = (stress === 'panicked' || intent === 'panic') ? 'emergency' : 'user';
+
+    // FIX-3/7: Topic routing — try answering common state questions locally
+    // before paying for an AI round-trip. Only applies to non-panic questions
+    // where the state engine already has a confident answer (oil, heat, next
+    // ingredient). Panic and updates always go to the AI — they need context.
+    if (intent === 'question' && priority !== 'emergency' && currentState) {
+      const reflexAnswer = ReflexEngine.getInstance().tryAnswerVoiceQuestion(transcript, currentState);
+      if (reflexAnswer) {
+        console.log('[VoiceEngine] reflex answered voice Q:', reflexAnswer.slice(0, 50));
+        this.ttsService?.speak(reflexAnswer);
+        this.triggerEngine.notifySpoken();
+        // Record in alert history so the AI knows this was said on the next real call
+        CookingStateEngine.getInstance().applyAIResponse(
+          { response: reflexAnswer, urgency_level: 'none' },
+          'normal',
+        );
+        return;
+      }
+    }
+
     await this.triggerEngine.enqueueVoice(transcript, priority);
   }
 

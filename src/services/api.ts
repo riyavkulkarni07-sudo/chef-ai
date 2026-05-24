@@ -20,20 +20,32 @@ const RETRY_TIMEOUT_MS = 4_000;
 // Splits accumulated text into complete sentences for streaming TTS.
 // Returns [completeSentences, remainder] so the caller can keep accumulating.
 
+// FIX-7: protect known abbreviations before splitting on periods so that
+// "Add 1 tbsp. oil" doesn't get cut into "Add 1 tbsp." + "oil".
+// Placeholder swap: replace abbrev periods with a rare Unicode char, split,
+// then restore. This is invisible to TTS which reads the final string.
+const ABBREV_PATTERN = /\b(approx|tbsp|tsp|oz|lbs?|mins?|hrs?|temp|no|vs|etc|fig|dept|est|avg|max|min|vol|wt|qty)\./gi;
+const ABBREV_PLACEHOLDER = '\u2060'; // word-joiner — zero-width, ignored by TTS
+
 function extractSentences(text: string): [string[], string] {
+  // Protect abbreviation periods before splitting
+  const protected_ = text.replace(ABBREV_PATTERN, (m) => m.slice(0, -1) + ABBREV_PLACEHOLDER);
+
   const sentences: string[] = [];
-  // Match sentence-ending punctuation followed by space or end of string
   const pattern = /[^.!?]+[.!?]+(?:\s|$)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
-  while ((match = pattern.exec(text)) !== null) {
-    const sentence = match[0].trim();
-    if (sentence.length > 3) sentences.push(sentence); // skip noise like "..."
+  while ((match = pattern.exec(protected_)) !== null) {
+    // Restore abbreviation periods and trim
+    const sentence = match[0].replace(new RegExp(ABBREV_PLACEHOLDER, 'g'), '.').trim();
+    if (sentence.length > 3) sentences.push(sentence);
     lastIndex = match.index + match[0].length;
   }
 
-  return [sentences, text.slice(lastIndex)];
+  // Restore placeholder in remainder too
+  const remainder = protected_.slice(lastIndex).replace(new RegExp(ABBREV_PLACEHOLDER, 'g'), '.');
+  return [sentences, remainder];
 }
 
 // ─── Stream parser (non-streaming path, unchanged) ────────────────────────────
@@ -121,9 +133,15 @@ async function parseStreamingWithCallback(
   const reader    = response.body.getReader();
   const decoder   = new TextDecoder();
   let buffer      = '';
-  let accumulated = '';       // full response text (for JSON parse at end)
-  let textBuffer  = '';       // partial sentence accumulator for TTS
-  let sentFired   = false;    // whether at least one sentence has fired
+  let accumulated = '';       // full response text (for JSON parse / __meta detection)
+  let textBuffer  = '';       // unused after fix, kept for compat
+  // FIX-6: track count of sentences already fired (not a boolean) so that
+  // multi-sentence responses don't re-fire sentence[1..N] on every subsequent delta.
+  let sentencesFired = 0;
+  // __meta: if the edge function sends a final SSE event with __meta: true,
+  // use that as the authoritative parsed response (server has already run
+  // safetyFilter + enforceWordLimit + trigger logging on it).
+  let metaResponse: Record<string, unknown> | null = null;
 
   try {
     while (true) {
@@ -144,6 +162,16 @@ async function parseStreamingWithCallback(
 
           let parsed: any;
           try { parsed = JSON.parse(raw); } catch { continue; }
+
+          // __meta detection FIRST — this event has no delta field so it must
+          // be checked before the `if (!delta) continue` guard below.
+          // The edge function sends this as the final SSE event after the stream
+          // closes, containing the full server-filtered parsed JSON.
+          if (parsed.__meta === true) {
+            const { __meta: _, ...rest } = parsed;
+            metaResponse = rest as Record<string, unknown>;
+            continue;
+          }
 
           let delta = '';
 
@@ -168,22 +196,16 @@ async function parseStreamingWithCallback(
           accumulated += delta;
           textBuffer  += delta;
 
-          // Extract complete sentences and fire TTS callback
-          // Only fire on the "response" field content, not JSON boilerplate.
-          // We detect we're inside the response string by looking for
-          // the "response": " prefix in the accumulated text.
+          // FIX-6: fire only new sentences (by index) so multi-sentence responses
+          // don't re-fire sentence[1..N] on every subsequent delta.
           const responseMatch = accumulated.match(/"response"\s*:\s*"((?:[^"\\]|\\.)*)"/);
           if (responseMatch) {
             const responseText = responseMatch[1].replace(/\\n/g, '\n').replace(/\\"/g, '"');
-            const [sentences, remainder] = extractSentences(responseText);
-            for (const sentence of sentences) {
-              // Only fire sentences we haven't fired yet
-              if (!sentFired || sentences.indexOf(sentence) > 0) {
-                onSentence(sentence);
-              }
+            const [sentences] = extractSentences(responseText);
+            for (let i = sentencesFired; i < sentences.length; i++) {
+              onSentence(sentences[i]);
             }
-            if (sentences.length > 0) sentFired = true;
-            textBuffer = remainder;
+            sentencesFired = sentences.length;
           }
         }
       }
@@ -191,6 +213,10 @@ async function parseStreamingWithCallback(
   } finally {
     reader.releaseLock();
   }
+
+  // Prefer the __meta response (server-filtered, server-word-limited) over
+  // trying to JSON.parse the accumulated raw stream text.
+  if (metaResponse) return metaResponse;
 
   if (!accumulated) return null;
   const cleaned = accumulated.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();

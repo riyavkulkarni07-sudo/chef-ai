@@ -14,6 +14,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import type { CookingState } from './CookingStateFusionEngine';
+import type { InternalState } from './CookingStateEngine';
 
 export type ReflexResponse = {
   type:       'voice' | 'ui_banner' | 'cut_open_prompt';
@@ -145,6 +146,59 @@ export class ReflexEngine {
       urgency:     'warning',
       suppressGPT: false,  // let GPT evaluate the visual after user shows camera
     });
+  }
+
+  // ── Voice Q&A reflex — Fix 3/7 ────────────────────────────────────────────
+  // Attempts to answer common mid-cook questions directly from live state,
+  // bypassing the AI entirely for ~100ms answers instead of ~2.5s.
+  // Returns a spoken answer string, or null if the AI should handle it.
+  //
+  // SAFETY RULE: never give a definitive "yes it's done / it's cooked" answer —
+  // those always go to the AI which can use the camera frame for visual evidence.
+  // Only answer questions whose answer is unambiguously readable from state.
+  tryAnswerVoiceQuestion(transcript: string, state: InternalState): string | null {
+    const t = transcript.toLowerCase().trim();
+
+    // ── Oil readiness ─────────────────────────────────────────────────────
+    const asksAboutOil = /\b(oil|pan)\b/.test(t) &&
+      /\b(ready|hot|good|ok|okay|warm enough|heat(ed)?|up to temp)\b/.test(t);
+    const asksOilReady = /\b(is (the )?(oil|pan) ready|is it ready (to add|for|to fry)|ready to add)\b/.test(t);
+
+    if (asksAboutOil || asksOilReady) {
+      const oil = state.inferred.oil_state;
+      if (oil === 'smoking')             return "Oil's too hot — take it off the heat now.";
+      if (oil === 'aggressive_bubbling') return "Oil's very hot — add carefully.";
+      if (oil === 'hot' || oil === 'ready') return "Yes, oil's ready — add when you're set.";
+      if (oil === 'heating')             return "Not quite — give it another 30 seconds.";
+      if (oil === 'none')                return null; // no oil context, let AI assess
+    }
+
+    // ── Heat level ────────────────────────────────────────────────────────
+    const asksAboutHeat = /\b(heat|temperature|temp|flame|burner)\b/.test(t) &&
+      /\b(too high|too hot|ok|okay|good|right|too low|correct|fine)\b/.test(t);
+    const asksHeatTooHigh = /\b(is it too hot|is (the )?heat too high|too much heat|heat too high)\b/.test(t);
+
+    if (asksAboutHeat || asksHeatTooHigh) {
+      const heat = state.inferred.heat_level;
+      if (heat === 'too_high') return "Heat's too high — lower it now.";
+      if (heat === 'high')     return "Heat's high — that's expected for this step.";
+      if (heat === 'medium')   return "Heat looks right.";
+      if (heat === 'low')      return "Heat's on the low side — you may want to turn it up.";
+      // heat === 'unknown' → fall through to AI
+    }
+
+    // ── Next ingredient ───────────────────────────────────────────────────
+    const asksWhatNext = /\b(what('?s| is) next|what (do|should) i add|what (goes|do i put) in( next)?|next ingredient)\b/.test(t);
+
+    if (asksWhatNext) {
+      const pending = state.observed.ingredients_pending;
+      if (pending.length > 0) return `Add ${pending[0]} next.`;
+      const added = state.observed.ingredients_added;
+      if (added.length > 0)   return "All ingredients for this step are in — keep going.";
+      // No ingredient context → let AI answer
+    }
+
+    return null;
   }
 
   // ── Internals ─────────────────────────────────────────────────────────────

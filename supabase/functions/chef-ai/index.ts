@@ -284,10 +284,17 @@ Steps rules:
 - Honour any dietary requirements or substitutions noted above.
 - Be specific to the dish variant and region -- generic steps are not acceptable.
 
+Also generate sensory_targets: a single compact string describing what the user should look for
+at key moments specific to THIS dish and variant. Cover the 2-3 most important visual/smell/texture
+cues a cook actually needs mid-cook (e.g. colour of the onions when they're properly caramelised,
+texture of the protein when it's seared correctly, consistency of the sauce). Be specific to this
+dish — avoid generic descriptions like "golden brown" when you can say "deep amber, jammy".
+
 Return ONLY this JSON. No markdown fences, no explanation:
 {
   "response": "greeting string here",
   "recipe_steps": [],
+  "sensory_targets": "compact dish-specific sensory description string",
   "urgency_level": "none",
   "emergency": false,
   "request_visual": false,
@@ -458,6 +465,132 @@ async function callGPT(
   });
   if (!res.ok) throw new Error(`GPT ${res.status}: ${await res.text()}`);
   return (await res.json()).choices?.[0]?.message?.content ?? '';
+}
+
+// ─── Streaming GPT caller ─────────────────────────────────────────────────────
+// STREAM-1: Pipes OpenAI SSE directly to the client while accumulating the full
+// text server-side. After the stream ends, runs safetyFilter + enforceWordLimit
+// + trigger logging, then sends a final SSE "__meta" event containing the full
+// parsed JSON so the client can call applyAIResponse() with correct data.
+//
+// Why __meta: the client's parseStreamingWithCallback can't safely JSON.parse
+// the raw accumulated OpenAI SSE text (it's the JSON value characters streaming
+// in piece by piece, not a well-formed SSE payload). The __meta event gives the
+// client the authoritative server-filtered response in one clean object.
+
+async function callGPTStreaming(
+  userMsg: any,
+  system: string,
+  responseMode: string,
+  trigger_type: string,
+  userId: string,
+  maxTokens = 400,
+): Promise<Response> {
+  const temperature = (responseMode === 'emergency' || responseMode === 'warning') ? 0 : 0.3;
+
+  const gptRes = await fetch('https://api.openai.com/v1/chat/completions', {
+    method:  'POST',
+    headers: {
+      'Content-Type':  'application/json',
+      'Authorization': `Bearer ${OPENAI_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model:       'gpt-4o',
+      max_tokens:  maxTokens,
+      temperature,
+      stream:      true,
+      messages:    [{ role: 'system', content: system }, userMsg],
+    }),
+  });
+
+  if (!gptRes.ok) {
+    const errText = await gptRes.text();
+    throw new Error(`GPT streaming ${gptRes.status}: ${errText}`);
+  }
+
+  const SSE_HEADERS = {
+    ...CORS,
+    'Content-Type':  'text/event-stream',
+    'Cache-Control': 'no-cache',
+    'Connection':    'keep-alive',
+  };
+
+  // Pipe OpenAI SSE → client while accumulating for the __meta event.
+  // TransformStream lets us intercept each chunk before forwarding it.
+  const encoder   = new TextEncoder();
+  const decoder   = new TextDecoder();
+  let   accumulated = '';
+
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = writable.getWriter();
+
+  // Kick off the pipe as a background task — return the readable immediately
+  // so Deno can start streaming to the client while we accumulate.
+  (async () => {
+    try {
+      const reader = gptRes.body!.getReader();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        // Forward raw chunk to client immediately
+        await writer.write(value);
+
+        // Also decode and accumulate the content delta for __meta
+        const text = decoder.decode(value, { stream: true });
+        buffer += text;
+
+        // Extract content deltas from SSE lines to accumulate full response
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          const raw = line.slice(6).trim();
+          if (raw === '[DONE]') continue;
+          try {
+            const evt = JSON.parse(raw);
+            const delta = evt.choices?.[0]?.delta?.content;
+            if (typeof delta === 'string') accumulated += delta;
+          } catch { /* skip malformed lines */ }
+        }
+      }
+
+      // Stream ended — run full finalise logic and send __meta event
+      const parsed = parseResponse(accumulated, trigger_type);
+      if (typeof parsed.response === 'string' && parsed.response) {
+        parsed.response = safetyFilter(parsed.response);
+        parsed.response = enforceWordLimit(parsed.response, responseMode);
+      }
+      if (typeof parsed.ingredient_quality_note === 'string' && parsed.ingredient_quality_note) {
+        parsed.ingredient_quality_note = safetyFilter(parsed.ingredient_quality_note);
+      }
+
+      // Log (non-blocking, same as finalise)
+      supabaseAdmin.from('trigger_logs').insert({
+        user_id:      userId,
+        trigger_type,
+        urgency:      parsed.urgency_level,
+        response_len: (parsed.response as string)?.length ?? 0,
+        response_mode: responseMode,
+        pan_detected: parsed.pan_detected ?? null,
+      }).then(({ error }: { error: any }) => {
+        if (error) console.warn('[chef-ai] stream trigger log failed:', error.message);
+      });
+
+      // Send __meta event — client uses this as the authoritative parsed response
+      const metaEvent = `data: ${JSON.stringify({ __meta: true, ...parsed })}\n\n`;
+      await writer.write(encoder.encode(metaEvent));
+
+    } catch (err) {
+      console.error('[chef-ai] callGPTStreaming pipe error:', err);
+    } finally {
+      writer.close().catch(() => {});
+    }
+  })();
+
+  return new Response(readable, { headers: SSE_HEADERS });
 }
 
 // ─── Response helpers ─────────────────────────────────────────────────────────
@@ -669,6 +802,21 @@ serve(async (req) => {
     const useClaudeModel = CLAUDE_TRIGGERS.has(trigger_type) ||
       (!OPENAI_API_KEY && trigger_type !== 'prefetch_ingredients');
 
+    // STREAM-5: structured triggers must NEVER stream — they return JSON that the
+    // client parses whole (recipe_steps array, nutrition object, ingredients list).
+    // Streaming would break the parsers that expect a complete JSON blob.
+    // Claude triggers (session_start, nutrition_summary) stay on JSON path always.
+    // prefetch_ingredients is GPT-only but also returns structured JSON.
+    const isStructuredTrigger =
+      CLAUDE_TRIGGERS.has(trigger_type) ||
+      trigger_type === 'prefetch_ingredients' ||
+      trigger_type === 'nutrition_summary';
+
+    // STREAM-1: real-time cooking triggers use SSE when the client requests it
+    // (body.stream === true). Frame-attached calls also go through GPT streaming
+    // when not a structured trigger.
+    const useStreaming = body.stream === true && !isStructuredTrigger && !useClaudeModel;
+
     let userMsg: any;
     if (frame_base64 && trigger_type !== 'prefetch_ingredients') {
       // BUG-G FIX: was two identical declarations (`system` then `system_`).
@@ -684,6 +832,10 @@ serve(async (req) => {
             { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${frame_base64}`, detail: 'low' } },
           ]};
 
+      // STREAM-1: frame-attached GPT calls can stream too
+      if (useStreaming) {
+        return callGPTStreaming(userMsg, system, response_mode, trigger_type, user.id);
+      }
       const raw = useClaudeModel
         ? await callClaude(userMsg, system)
         : await callGPT(userMsg, system, response_mode);
@@ -716,8 +868,7 @@ serve(async (req) => {
     // system prompt gave Claude conflicting instructions — the real-time sous-chef
     // persona and pan-detection schema on top of the session/nutrition prompts.
     // These triggers now get a minimal neutral system prompt instead.
-    const isStructuredTrigger = trigger_type === 'session_start' || trigger_type === 'nutrition_summary';
-    const system = isStructuredTrigger
+    const structuredSystem = isStructuredTrigger
       ? 'You are a helpful culinary AI assistant. Return only valid JSON exactly as instructed. No markdown fences, no explanation.'
       : BASE_SYSTEM_PROMPT + '\n\n' + OUTPUT_SCHEMA;
 
@@ -725,9 +876,14 @@ serve(async (req) => {
       : trigger_type === 'nutrition_summary'           ? 800
       : 1200;
 
+    // STREAM-1: route eligible text-only GPT triggers to streaming path
+    if (useStreaming) {
+      return callGPTStreaming(userMsg, structuredSystem, response_mode, trigger_type, user.id);
+    }
+
     const raw = useClaudeModel
-      ? await callClaude(userMsg, system, maxTokens)
-      : await callGPT(userMsg, system, response_mode);
+      ? await callClaude(userMsg, structuredSystem, maxTokens)
+      : await callGPT(userMsg, structuredSystem, response_mode);
     return finalise(raw, trigger_type, response_mode, user.id);
 
   } catch (err) {

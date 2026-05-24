@@ -625,6 +625,17 @@ export class FrameAnalyser {
 
   // ── Reset ──────────────────────────────────────────────────────────────────
 
+  // Called by TriggerEngine on cooking phase transitions so one-shot detectors
+  // (BubbleDetector, EdgeDetector) can re-fire in the new phase context.
+  // ShimmerDetector and SteamDetector are intentionally NOT reset here — shimmer
+  // fires once at session start (oil heating), steam once during simmering.
+  // Resetting them on phase transitions would cause spurious repeated signals.
+  resetOneShots(): void {
+    this.bub.resetOneShot();
+    this.edge.resetOneShot();
+    console.log('[FrameAnalyser] one-shot detectors reset for phase transition');
+  }
+
   private resetDetectors(): void {
     this.lum.reset();
     this.mot.reset();
