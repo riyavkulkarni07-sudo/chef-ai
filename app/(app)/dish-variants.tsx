@@ -42,7 +42,7 @@ function getDishRating(id: string): string {
 function getDishDescription(dish: Dish, firstVariant?: DishVariant): string {
   const tagline = firstVariant?.tagline?.trim();
   if (tagline) {
-    return `${tagline}. ChefAI adapts guidance in real time to your pace, cookware and substitutions.`;
+    return `${tagline}. Solis adapts guidance in real time to your pace, cookware and substitutions.`;
   }
   const spiceMap: Record<string, string> = {
     none: 'mild', mild: 'lightly spiced', medium: 'well-spiced',

@@ -43,7 +43,7 @@ export default function SignupScreen() {
     const year = parseInt(birthYear, 10);
     if (!birthYear || isNaN(year)) return 'Enter your birth year (e.g. 2005).';
     const age = new Date().getFullYear() - year;
-    if (age < 13)  return 'You must be at least 13 years old to use ChefAI.';
+    if (age < 13)  return 'You must be at least 13 years old to use Solis.';
     if (age > 120) return 'Enter a valid birth year.';
 
     return { email: trimmedEmail, age, name: trimmedName };
@@ -196,7 +196,7 @@ export default function SignupScreen() {
               returnKeyType="done"
               onSubmitEditing={handleSignup}
             />
-            <Text style={styles.ageNote}>You must be 13 or older to use ChefAI.</Text>
+            <Text style={styles.ageNote}>You must be 13 or older to use Solis.</Text>
           </View>
 
           <TouchableOpacity

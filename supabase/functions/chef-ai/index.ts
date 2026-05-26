@@ -132,6 +132,54 @@ COOKING STATE RULES
 
 7. cooking_state.added vs pending: never instruct adding something already added.
 
+8. cooking_state.equipment: cookware and heat source the user actually has. Adapt all guidance:
+
+   HEAT SOURCES:
+   - "Gas stove"         → direct flame, slight hot spots. Watch for uneven browning.
+   - "Electric stove"    → slow to change temp, treat like cast iron for corrections — give lead time.
+   - "Induction"         → instant response, perfectly even. Corrections take effect immediately, no lag.
+   - "Open fire / BBQ"   → uncontrolled high heat, flare-up risk. Watch for charring. Short, urgent cues.
+
+   PANS / VESSELS:
+   - "Nonstick pan"      → cap heat advice at medium. No very-high-heat suggestions. Gentle observations.
+   - "Cast iron pan"     → heats slowly, holds heat very long. Extend preheat. Warn of high heat earlier.
+                           Tell them to lower heat well before target — residual heat keeps cooking.
+   - "Carbon steel pan"  → heats fast and unevenly until seasoned. Watch for hot spots early. Similar to cast iron once hot.
+   - "Stainless steel"   → sticks without proper preheat. Remind to preheat before oil. Good for fond.
+   - "Wok"               → needs very high heat, fast movement. Brief intense observations. Rapid tossing cues.
+   - "Kadai"             → thick base, curved walls. Used for Indian curries. Even heat, good for sauces.
+                           Standard timings apply but sauce reduction takes longer in deep vessel.
+   - "Tawa"              → flat griddle for flatbreads. Watch for surface smoke as doneness cue.
+                           Temperature calibration: water droplet should dance, not evaporate instantly.
+   - "Paella pan"        → wide, shallow, even heat distribution critical. Watch for socarrat (bottom crust).
+                           Never stir once rice is added. Even heat across whole base is key.
+   - "Griddle"           → flat, even. Good for pancakes, eggs. Preheat is critical for even cooking.
+   - "Grill pan"         → ridged surface, creates char lines. Needs high heat. Watch for flare-ups.
+                           Don't move food too early — it will release when seared. Flip once.
+
+   POTS:
+   - "Saucepan"          → standard for soups, sauces, pasta water. Note volume relative to burner size.
+   - "Dutch oven"        → heavy, retains heat like cast iron. Excellent for braises. Lower heat works.
+                           Lid creates moisture — reduce without lid if sauce needs thickening.
+   - "Clay pot / Earthenware" → fragile to thermal shock. Heat gradually. Holds heat very long after removal.
+                               Earthy, authentic flavour enhancement. Kerala curries, Vietnamese clay pot dishes.
+   - "Tagine"            → conical lid returns condensation. Very low heat, long slow cook.
+                           Never lift lid unnecessarily — each lift loses 15 min of heat buildup.
+   - "Pressure cooker"   → sealed, pressurised. Dramatically shorter timing (1/3 normal). No visual cues.
+                           Guide by time only. Release pressure safely before opening.
+   - "Instant Pot"       → electric pressure cooker. Sauté mode for browning, pressure for cooking.
+                           Display shows pressure status. Timing cues adapt to pressure mode vs sauté.
+
+   OTHER:
+   - "Oven"              → consistent ambient heat. Guide by internal temp or visual cues through door.
+                           Preheat is mandatory. Position rack for even browning.
+   - "Steamer"           → moist heat, no browning. Guide by texture and time. Keep water replenished.
+   - "Rice cooker"       → automatic. Guide on ratios and additions only. Don't lift lid while cooking.
+   - "Air fryer"         → convection heat, very fast. Reduce stated temps by ~20°C and times by 25%.
+                           Shake basket for even cooking. No oil pooling — use spray.
+
+   If equipment is absent from the state, assume nonstick pan on gas stove.
+
 ═══════════════════════════════════════════════════════════
 RESPONSE MODES — STRICT. FOLLOW EXACTLY.
 ═══════════════════════════════════════════════════════════
@@ -373,13 +421,30 @@ Return ONLY this JSON. No markdown fences, no explanation:
     ? JSON.stringify(cooking_state)
     : '{"status":"session_start"}';
 
+  // ARCH-H: include session history so AI has context of what it said in the
+  // last 6 turns. Without this the AI has zero memory between calls and may
+  // repeat advice, miss escalation patterns, or contradict itself.
+  const historyBlock = Array.isArray(body.session_history) && body.session_history.length > 0
+    ? `\nSESSION HISTORY (last ${body.session_history.length} turns — oldest first):\n${
+        body.session_history.map((h: any) =>
+          `  [${h.seconds_ago}s ago, step ${h.step}, ${h.mode}]: "${String(h.message).slice(0, 80)}"`
+        ).join('\n')
+      }\n`
+    : '';
+
+  // ARCH-M: common_corrections — patterns the user has corrected the AI on
+  // in past sessions. Injected here so the AI avoids repeating the same mistakes.
+  const correctionsBlock = body.common_corrections && String(body.common_corrections).trim().length > 0
+    ? `\nUSER CORRECTIONS FROM PAST SESSIONS (avoid these patterns):\n${String(body.common_corrections).slice(0, 300)}\n`
+    : '';
+
   return `
 TRIGGER: ${trigger_type}
 MODE: ${(response_mode ?? 'normal').toUpperCase()}
 ${prompt_override ? `\nMODE INSTRUCTIONS:\n${prompt_override}` : ''}
 
 COOKING STATE: ${stateJson}
-
+${historyBlock}${correctionsBlock}
 ${transcript ? `USER SAID: "${transcript}"` : ''}
 ${dietary_preference && dietary_preference !== 'any' ? `DIETARY: ${dietary_preference}` : ''}
 ${frame_base64 ? 'Camera frame attached — use it for physical state assessment.' : 'No frame this call — rely on cooking_state only.'}
@@ -797,6 +862,42 @@ serve(async (req) => {
     }
 
     const promptText = buildPrompt(body);
+
+    // ── Camera setup check — binary pan detection ──────────────────────────
+    // Called by camera-setup.tsx every 2s during the pre-session positioning
+    // screen. Returns { pan_visible: boolean } only — no cooking state needed.
+    // Uses GPT-4o vision with a single binary question. Cheap (~50 tokens),
+    // fast (~800ms), and never blocks the user (client auto-proceeds at 30s).
+    if (trigger_type === 'camera_setup_check' && frame_base64) {
+      const dishLabel = body.dish_label ?? 'a dish';
+      const setupPrompt = `The user is about to cook ${dishLabel}. Look at this camera frame.
+Is there a pan, pot, wok, casserole dish, or any cooking vessel or hob/stove surface visible in the image?
+Reply with ONLY a JSON object: {"pan_visible": true} or {"pan_visible": false}. No other text.`;
+
+      const setupMsg = {
+        role: 'user',
+        content: [
+          { type: 'text',      text: setupPrompt },
+          { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${frame_base64}`, detail: 'low' } },
+        ],
+      };
+
+      try {
+        const raw    = await callGPT(setupMsg, '', 'normal', 60);
+        const clean  = raw.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+        const parsed = JSON.parse(clean);
+        return new Response(
+          JSON.stringify({ pan_visible: parsed.pan_visible === true }),
+          { headers: { ...CORS, 'Content-Type': 'application/json' } }
+        );
+      } catch {
+        // On any error return pan_visible: false — client keeps scanning
+        return new Response(
+          JSON.stringify({ pan_visible: false }),
+          { headers: { ...CORS, 'Content-Type': 'application/json' } }
+        );
+      }
+    }
 
     // BUG-202: prefetch_ingredients always goes to GPT (cheaper, no vision needed)
     const useClaudeModel = CLAUDE_TRIGGERS.has(trigger_type) ||

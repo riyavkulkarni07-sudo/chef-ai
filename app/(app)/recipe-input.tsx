@@ -231,7 +231,7 @@ export default function RecipeInputScreen() {
         {profile?.skill_level && (
           <View style={styles.skillNote}>
             <Text style={styles.skillNoteText}>
-              ChefAI will guide you at{' '}
+              Solis will guide you at{' '}
               <Text style={{ color: ORANGE }}>{profile.skill_level}</Text>
               {' '}level. Change this in settings.
             </Text>
@@ -250,7 +250,7 @@ export default function RecipeInputScreen() {
         </TouchableOpacity>
 
         <Text style={styles.disclaimer}>
-          ChefAI will analyse your recipe and guide you through it step by step.
+          Solis will analyse your recipe and guide you through it step by step.
         </Text>
       </ScrollView>
     </KeyboardAvoidingView>

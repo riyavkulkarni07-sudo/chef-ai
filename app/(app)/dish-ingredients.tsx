@@ -31,38 +31,241 @@ const GREEN    = '#50C878';
 const PURPLE   = '#A050FF';
 const SUPABASE_URL = process.env.EXPO_PUBLIC_SUPABASE_URL;
 
-const ALL_EQUIPMENT = ['Gas stove', 'Electric stove', 'Induction', 'Cast iron pan', 'Nonstick pan', 'Wok'];
+// ─── Equipment ────────────────────────────────────────────────────────────────
+// Grouped by type for the UI chip grid. Each group renders with a section label.
+// These strings are sent verbatim to the AI — keep them concise and unambiguous.
 
-// Derive sensible equipment defaults from dish properties
+const EQUIPMENT_GROUPS: { label: string; items: string[] }[] = [
+  {
+    label: 'Heat source',
+    items: ['Gas stove', 'Electric stove', 'Induction', 'Open fire / BBQ'],
+  },
+  {
+    label: 'Pan / vessel',
+    items: [
+      'Nonstick pan',
+      'Cast iron pan',
+      'Carbon steel pan',
+      'Stainless steel pan',
+      'Wok',
+      'Kadai',
+      'Tawa',
+      'Paella pan',
+      'Griddle',
+      'Grill pan',
+    ],
+  },
+  {
+    label: 'Pot',
+    items: [
+      'Saucepan',
+      'Dutch oven',
+      'Clay pot / Earthenware',
+      'Tagine',
+      'Pressure cooker',
+      'Instant Pot',
+    ],
+  },
+  {
+    label: 'Other',
+    items: ['Oven', 'Steamer', 'Rice cooker', 'Air fryer'],
+  },
+];
+
+// Flat list for lookups
+const ALL_EQUIPMENT: string[] = EQUIPMENT_GROUPS.flatMap(g => g.items);
+
+// ─── Equipment defaults ────────────────────────────────────────────────────────
+// Auto-selects sensible defaults based on dish properties so the chips
+// are pre-filled when the user arrives at this screen.
+
 function getEquipmentDefaults(dish: Dish | undefined): Set<string> {
-  const defaults = new Set<string>(['Gas stove']);
-  if (!dish) { defaults.add('Nonstick pan'); return defaults; }
+  const eq = new Set<string>();
+
+  if (!dish) {
+    eq.add('Gas stove');
+    eq.add('Nonstick pan');
+    return eq;
+  }
+
   const tags = (dish.tags ?? []).join(' ').toLowerCase();
   const cats = dish.category.join(' ').toLowerCase();
-  if (tags.includes('wok') || cats.includes('chinese') || cats.includes('thai') || tags.includes('stir-fry')) {
-    defaults.add('Wok');
-  } else if (tags.includes('cast iron') || tags.includes('bbq') || tags.includes('grilled') || tags.includes('charcoal')) {
-    defaults.add('Cast iron pan');
+  const sub  = (dish.sub_category ?? '').toLowerCase();
+
+  // ── Heat source ──────────────────────────────────────────────────────────
+  // Default to gas — most versatile. BBQ dishes default to open fire.
+  if (tags.includes('bbq') || tags.includes('korean-bbq') ||
+      tags.includes('charcoal') || tags.includes('jerk')) {
+    eq.add('Open fire / BBQ');
   } else {
-    defaults.add('Nonstick pan');
+    eq.add('Gas stove');
   }
-  return defaults;
+
+  // ── Pan / vessel ─────────────────────────────────────────────────────────
+
+  // Wok dishes — Chinese stir-fry, Thai, some Korean
+  if (tags.includes('wok') || tags.includes('stir-fry') ||
+      cats.includes('chinese') || cats.includes('thai')) {
+    eq.add('Wok');
+    return eq;
+  }
+
+  // Kadai — Indian curries, street food, paneer dishes
+  if (tags.includes('kadai') || tags.includes('curry') ||
+      (cats.includes('indian') && !tags.includes('dosa') &&
+       !tags.includes('dum') && !tags.includes('biryani') &&
+       !tags.includes('tandoor') && !tags.includes('fried') &&
+       sub !== 'breakfast')) {
+    eq.add('Kadai');
+    return eq;
+  }
+
+  // Tawa — South Indian flatbreads, dosa, paratha, crepes
+  if (tags.includes('dosa') || tags.includes('tawa') ||
+      tags.includes('flatbread') || tags.includes('paratha') ||
+      tags.includes('pancake') || tags.includes('crepe') ||
+      tags.includes('pancakes')) {
+    eq.add('Tawa');
+    return eq;
+  }
+
+  // Paella pan — Spanish paella only
+  if (tags.includes('paella') || tags.includes('spanish') ||
+      cats.includes('spanish')) {
+    eq.add('Paella pan');
+    return eq;
+  }
+
+  // Tagine / clay pot — Moroccan, Middle Eastern stews
+  if (tags.includes('tagine') || tags.includes('clay') ||
+      (cats.includes('middle_eastern') && tags.includes('stew'))) {
+    eq.add('Tagine');
+    return eq;
+  }
+
+  // Grill pan — grilled meats, BBQ without open fire, Korean galbi
+  if (tags.includes('grilled') || tags.includes('kebab') ||
+      tags.includes('skewer') || tags.includes('skewers') ||
+      tags.includes('korean-bbq')) {
+    eq.add('Grill pan');
+    return eq;
+  }
+
+  // Cast iron — American BBQ, seared meats, cornbread, fajitas
+  if (tags.includes('cast iron') || tags.includes('smash') ||
+      tags.includes('sizzling') || tags.includes('smoky') ||
+      tags.includes('burger')) {
+    eq.add('Cast iron pan');
+    return eq;
+  }
+
+  // ── Pot ──────────────────────────────────────────────────────────────────
+
+  // Dutch oven — French braises, slow-cooked stews, biryani dum
+  if (tags.includes('braise') || tags.includes('braised') ||
+      tags.includes('dum') || tags.includes('slow-cook') ||
+      tags.includes('confit') || cats.includes('french')) {
+    eq.add('Dutch oven');
+    return eq;
+  }
+
+  // Pressure cooker — dal, beans, tough cuts
+  if (tags.includes('pressure') || tags.includes('lentil') ||
+      tags.includes('lentils') || tags.includes('kidney-beans') ||
+      tags.includes('beans')) {
+    eq.add('Pressure cooker');
+    return eq;
+  }
+
+  // Clay pot / Earthenware — Kerala fish curry, Vietnamese caramel pork
+  if (tags.includes('clay') || tags.includes('coconut') && cats.includes('indian')) {
+    eq.add('Clay pot / Earthenware');
+    return eq;
+  }
+
+  // ── Other ────────────────────────────────────────────────────────────────
+
+  // Oven — baking, roasting, tandoor-style, pizza, pies
+  if (tags.includes('baking') || tags.includes('baked') ||
+      tags.includes('tandoor') || tags.includes('roast') ||
+      tags.includes('roasted') || tags.includes('pizza') ||
+      tags.includes('pastry') || sub === 'dessert') {
+    eq.add('Oven');
+    return eq;
+  }
+
+  // Steamer — dim sum, dumplings, steamed buns, idli
+  if (tags.includes('steamed') || tags.includes('steamed-bun') ||
+      tags.includes('dim-sum') || tags.includes('dumplings') ||
+      tags.includes('dumpling')) {
+    eq.add('Steamer');
+    return eq;
+  }
+
+  // Rice cooker — donburi, onigiri, plain rice dishes
+  if (tags.includes('rice-bowl') || tags.includes('donburi') ||
+      tags.includes('rice-balls')) {
+    eq.add('Rice cooker');
+    return eq;
+  }
+
+  // Default fallback
+  eq.add('Nonstick pan');
+  return eq;
 }
 
-// Derive AI notes from dish + equipment
+// ─── AI notes ─────────────────────────────────────────────────────────────────
+// Short informational chips shown under "Solis will adjust for your setup".
+// These are display-only — the real AI adaptation happens via the equipment
+// field in cooking_state. Keep these concise and reassuring.
+
 function getAINotes(dish: Dish | undefined, equipment: Set<string>): string[] {
-  const notes: string[] = ['Guidance adapts to your cookware and substitutions.'];
+  const notes: string[] = [];
   const tags = (dish?.tags ?? []).join(' ').toLowerCase();
-  if (tags.includes('curry') || tags.includes('sauce')) {
-    notes.push('Sauce consistency is monitored — ChefAI will tell you when to reduce or add liquid.');
+
+  // Cookware-specific notes
+  if (equipment.has('Kadai')) {
+    notes.push('Kadai detected — Solis adjusts for its thick base and curved walls.');
+  } else if (equipment.has('Cast iron pan')) {
+    notes.push('Cast iron retains heat long — Solis factors that into timing and warnings.');
+  } else if (equipment.has('Carbon steel pan')) {
+    notes.push('Carbon steel heats fast and unevenly at first — Solis watches for hot spots.');
+  } else if (equipment.has('Wok')) {
+    notes.push('Wok cooking needs high heat — Solis paces guidance for fast stir-fry.');
+  } else if (equipment.has('Tawa')) {
+    notes.push('Tawa guidance adjusted — Solis monitors surface temperature for flatbreads.');
+  } else if (equipment.has('Paella pan')) {
+    notes.push('Paella pan detected — Solis watches for even heat distribution.');
+  } else if (equipment.has('Tagine')) {
+    notes.push('Tagine cooking is slow — Solis adjusts timing for clay-sealed steam cooking.');
+  } else if (equipment.has('Dutch oven')) {
+    notes.push('Dutch oven retains heat — Solis adjusts for slow braise timing.');
+  } else if (equipment.has('Pressure cooker')) {
+    notes.push('Pressure cooker — Solis adjusts timing for pressurised cooking.');
+  } else if (equipment.has('Grill pan')) {
+    notes.push('Grill pan detected — Solis watches for char lines and flare-ups.');
   }
+
+  // Heat source notes
   if (equipment.has('Induction')) {
-    notes.push('Induction heats evenly — timing cues will be adjusted accordingly.');
-  } else if (equipment.has('Gas stove')) {
-    notes.push('Gas stove? ChefAI watches for hot spots and adjusts flame guidance.');
+    notes.push('Induction heats evenly and responds instantly — timing cues adjusted.');
+  } else if (equipment.has('Electric stove')) {
+    notes.push('Electric stove is slow to change — Solis gives earlier adjustment cues.');
+  } else if (equipment.has('Open fire / BBQ')) {
+    notes.push('Open fire — Solis watches for flare-ups and adjusts heat guidance.');
   }
-  if (equipment.has('Cast iron pan')) {
-    notes.push('Cast iron retains heat longer — ChefAI will factor that into timing.');
+
+  // Dish context notes
+  if (tags.includes('curry') || tags.includes('sauce')) {
+    notes.push('Sauce consistency monitored — Solis tells you when to reduce or add liquid.');
+  }
+  if (tags.includes('dum') || tags.includes('biryani')) {
+    notes.push('Dum cooking — Solis manages steam seal timing and heat pacing.');
+  }
+
+  // Always include a base note, cap at 3
+  if (notes.length === 0) {
+    notes.push('Guidance adapts to your cookware and heat source throughout cooking.');
   }
   return notes.slice(0, 3);
 }
@@ -113,7 +316,7 @@ export default function DishIngredientsScreen() {
   const {
     selectedVariant, customRecipe, prefetchedIngredients,
     ingredientsPrefetchState, servings, setServings, setSubstitutionNote,
-    setIngredientsPrefetchState, clearPrefetchedIngredients,
+    setIngredientsPrefetchState, clearPrefetchedIngredients, setEquipment,
   } = useSessionStore();
   const profile = useUserStore(s => s.profile);
 
@@ -397,7 +600,7 @@ export default function DishIngredientsScreen() {
           <View style={[styles.card, styles.errorCard]}>
             <Text style={styles.errorTitle}>Could not load ingredients</Text>
             <Text style={styles.errorSub}>
-              ChefAI may be warming up. You can still cook — or tap to retry.
+              Solis may be warming up. You can still cook — or tap to retry.
             </Text>
             <TouchableOpacity style={styles.retryBtn} onPress={retryPrefetch} activeOpacity={0.85}>
               <Text style={styles.retryBtnText}>Retry</Text>
@@ -408,7 +611,7 @@ export default function DishIngredientsScreen() {
         {isCustom && !isLoading && (
           <View style={[styles.card, styles.customCard]}>
             <Text style={styles.customCardText}>
-              Your recipe is ready. ChefAI will guide you through each step in real time.
+              Your recipe is ready. Solis will guide you through each step in real time.
             </Text>
           </View>
         )}
@@ -463,34 +666,39 @@ export default function DishIngredientsScreen() {
           </View>
         )}
 
-        {/* Equipment */}
+        {/* Equipment — grouped by type */}
         <Text style={[styles.sectionLabel, { marginTop: 24 }]}>COOKING SETUP</Text>
-        <View style={styles.equipGrid}>
-          {ALL_EQUIPMENT.map(item => (
-            <TouchableOpacity
-              key={item}
-              style={[styles.equipChip, equipment.has(item) && styles.equipChipOn]}
-              onPress={() => {
-                setEquipment(prev => {
-                  const next = new Set(prev);
-                  next.has(item) ? next.delete(item) : next.add(item);
-                  return next;
-                });
-              }}
-              activeOpacity={0.8}
-            >
-              <Text style={[styles.equipChipText, equipment.has(item) && styles.equipChipTextOn]}>
-                {item}
-              </Text>
-            </TouchableOpacity>
-          ))}
-        </View>
+        {EQUIPMENT_GROUPS.map(group => (
+          <View key={group.label}>
+            <Text style={styles.equipGroupLabel}>{group.label}</Text>
+            <View style={styles.equipGrid}>
+              {group.items.map(item => (
+                <TouchableOpacity
+                  key={item}
+                  style={[styles.equipChip, equipment.has(item) && styles.equipChipOn]}
+                  onPress={() => {
+                    setEquipment(prev => {
+                      const next = new Set(prev);
+                      next.has(item) ? next.delete(item) : next.add(item);
+                      return next;
+                    });
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Text style={[styles.equipChipText, equipment.has(item) && styles.equipChipTextOn]}>
+                    {item}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          </View>
+        ))}
 
         {/* AI notes */}
         <View style={[styles.card, styles.aiCard, { marginTop: 20 }]}>
           <View style={styles.aiCardHeader}>
             <SparkleOrb />
-            <Text style={styles.aiCardTitle}>ChefAI will adjust for your setup</Text>
+            <Text style={styles.aiCardTitle}>Solis will adjust for your setup</Text>
           </View>
           {aiNotes.map((note, i) => (
             <View key={i} style={styles.aiNoteRow}>
@@ -505,7 +713,13 @@ export default function DishIngredientsScreen() {
       <View style={[styles.ctaWrap, { paddingBottom: insets.bottom + 12 }]}>
         <TouchableOpacity
           style={[styles.ctaBtn, starting && styles.ctaBtnOff]}
-          onPress={() => { setStarting(true); router.push('/(app)/cooking-session'); }}
+          onPress={() => {
+            setStarting(true);
+            // Persist equipment selection so cooking-session and CookingStateEngine
+            // can pass it to the AI on every live call throughout the session.
+            setEquipment([...equipment]);
+            router.push('/(app)/camera-setup');
+          }}
           disabled={starting}
           activeOpacity={0.9}
         >
@@ -564,7 +778,8 @@ const styles = StyleSheet.create({
   subBtn:       { backgroundColor: ORANGE_BG, borderWidth: 1, borderColor: ORANGE_BD, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 5 },
   subBtnText:   { color: ORANGE, fontSize: 11, fontWeight: '600' },
 
-  equipGrid:       { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  equipGrid:       { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 12 },
+  equipGroupLabel: { fontSize: 10, fontWeight: '600', color: 'rgba(245,241,234,0.35)', textTransform: 'uppercase', letterSpacing: 0.8, marginBottom: 8, marginTop: 4 },
   equipChip:       { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999, backgroundColor: CARD, borderWidth: 1, borderColor: BORDER },
   equipChipOn:     { backgroundColor: ORANGE_BG, borderColor: ORANGE_BD },
   equipChipText:   { color: DIM3, fontSize: 13, fontWeight: '500' },

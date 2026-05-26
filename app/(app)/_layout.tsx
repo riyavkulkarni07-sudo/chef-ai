@@ -61,7 +61,7 @@ export default function AppLayout() {
         animation:        'slide_from_right',
       }}
     >
-      <Stack.Screen name="index"             options={{ title: 'ChefAI',           headerShown: true }} />
+      <Stack.Screen name="index"             options={{ title: 'Solis',           headerShown: true }} />
       <Stack.Screen name="dish-search"       options={{ title: 'Find a dish',       headerShown: true }} />
       <Stack.Screen name="dish-variants"     options={{ title: 'Choose a style',    headerShown: true }} />
       <Stack.Screen name="recipe-input"      options={{ title: 'Your recipe',       headerShown: true }} />
@@ -76,9 +76,19 @@ export default function AppLayout() {
           animation:      'fade',
         }}
       />
+      <Stack.Screen
+        name="camera-setup"
+        options={{
+          title:          'Camera Setup',
+          headerShown:    false,
+          gestureEnabled: false,
+          animation:      'fade',
+        }}
+      />
       <Stack.Screen name="nutrition-summary" options={{ title: 'Session complete',  headerShown: true }} />
-      <Stack.Screen name="paywall"           options={{ title: 'ChefAI Plans',      headerShown: true, presentation: 'modal' }} />
+      <Stack.Screen name="paywall"           options={{ title: 'Solis Plans',      headerShown: true, presentation: 'modal' }} />
       <Stack.Screen name="settings"          options={{ title: 'Settings',          headerShown: true }} />
+      <Stack.Screen name="profile"           options={{ title: 'Profile',           headerShown: true }} />
     </Stack>
   );
 }

@@ -33,14 +33,12 @@ import { Audio } from 'expo-av';
 import * as FileSystem from 'expo-file-system';
 import { AppState } from 'react-native';
 import {
-  PorcupineManager,
-} from '@picovoice/porcupine-react-native';
-import {
-  PORCUPINE_ACCESS_KEY,
-  BUILT_IN_KEYWORD,
+  WakeWord,
+  getWakeWordEmitter,
+  isWakeWordAvailable,
+  WAKE_WORD_EVENT,
   WAKE_WORD_SENSITIVITY,
-  WAKE_WORD_MODE,
-} from '../config/wakeWord';
+} from '../modules/WakeWordNative';
 import { TriggerEngine } from './TriggerEngine';
 import { ResponsePolicyEngine } from './ResponsePolicyEngine';
 import { CookingStateEngine } from './CookingStateEngine';
@@ -84,10 +82,10 @@ export class VoiceEngine {
   private appStateSubscription: any = null;
   private activeRecording: Audio.Recording | null = null;
 
-  // Porcupine state
-  private porcupineManager: PorcupineManager | null = null;
-  private wakeWordActive = false;
+  // OpenWakeWord state
+  private wakeWordActive         = false;
   private wakeWordRestartPending = false;
+  private wakeWordSubscription: { remove: () => void } | null = null;
 
   init(
     ttsService: TTSService,
@@ -108,7 +106,7 @@ export class VoiceEngine {
     this.appStateSubscription = AppState.addEventListener('change', (nextState) => {
       if (nextState !== 'active') {
         if (this.isRecording) this.abortRecording();
-        this.stopWakeWordListener();
+        void this.stopWakeWordListener();
       } else {
         void this.startWakeWordListener();
       }
@@ -122,7 +120,7 @@ export class VoiceEngine {
       this.appStateSubscription = null;
     }
     if (this.isRecording) this.abortRecording();
-    this.stopWakeWordListener();
+    void this.stopWakeWordListener();
   }
 
   // ── Wake word listener ─────────────────────────────────────────────────────
@@ -130,62 +128,58 @@ export class VoiceEngine {
   private async startWakeWordListener(): Promise<void> {
     if (this.wakeWordActive || this.isRecording || this.wakeWordRestartPending) return;
 
+    // Wake word is Android-only — iOS uses tap-to-talk only
+    if (!isWakeWordAvailable) {
+      console.log('[VoiceEngine] wake word not available on this platform — tap-to-talk only');
+      return;
+    }
+
     try {
-      const onDetection = (_keywordIndex: number) => {
-        console.log('[VoiceEngine] wake word detected');
+      const emitter = getWakeWordEmitter();
+      if (!emitter) return;
+
+      // Subscribe to wake word detection events BEFORE starting the native listener
+      this.wakeWordSubscription = emitter.addListener(WAKE_WORD_EVENT, () => {
+        console.log('[VoiceEngine] wake word detected — starting recording');
         if (this.isRecording) return;
-        this.stopWakeWordListener();
-        this.startListening().catch(err =>
-          console.warn('[VoiceEngine] startListening after wake word failed:', err)
+        void this.stopWakeWordListener().then(() =>
+          this.startListening().catch(err =>
+            console.warn('[VoiceEngine] startListening after wake word failed:', err)
+          )
         );
-      };
+      });
 
-      const onError = (error: string) => {
-        console.warn('[VoiceEngine] Porcupine error:', error);
-        this.wakeWordActive   = false;
-        this.porcupineManager = null;
-        if (!this.wakeWordRestartPending) {
-          this.wakeWordRestartPending = true;
-          setTimeout(() => {
-            this.wakeWordRestartPending = false;
-            void this.startWakeWordListener();
-          }, 3000);
-        }
-      };
-
-      // Both modes use the same fromBuiltInKeywords call for now.
-      // WAKE_WORD_MODE === 'custom' with a commented-out path falls back to built-in
-      // until .ppn files are provided (documented in wakeWord.ts).
-      this.porcupineManager = await PorcupineManager.fromBuiltInKeywords(
-        PORCUPINE_ACCESS_KEY,
-        [BUILT_IN_KEYWORD],
-        onDetection,
-        onError,
-        [WAKE_WORD_SENSITIVITY],
-      );
-
-      await this.porcupineManager.start();
+      await WakeWord.startListening(WAKE_WORD_SENSITIVITY);
       this.wakeWordActive = true;
-      console.log('[VoiceEngine] wake word listener active');
+      console.log('[VoiceEngine] OpenWakeWord listener active');
 
     } catch (err) {
       console.warn('[VoiceEngine] wake word failed to start (tap-to-talk still works):', err);
-      this.wakeWordActive   = false;
-      this.porcupineManager = null;
+      this.wakeWordSubscription?.remove();
+      this.wakeWordSubscription = null;
+      this.wakeWordActive = false;
+
+      // Retry after 3s — same pattern as the old Porcupine implementation
+      if (!this.wakeWordRestartPending) {
+        this.wakeWordRestartPending = true;
+        setTimeout(() => {
+          this.wakeWordRestartPending = false;
+          void this.startWakeWordListener();
+        }, 3000);
+      }
     }
   }
 
-  private stopWakeWordListener(): void {
-    if (!this.porcupineManager) return;
-    // BUG-114: set wakeWordActive = false SYNCHRONOUSLY before the async stop.
-    // The old code set it after mgr.stop().catch(), but stop() is async.
-    // A rapid background/foreground cycle could call startWakeWordListener()
-    // before the flag was cleared, starting a second instance.
+  private async stopWakeWordListener(): Promise<void> {
+    // Set flag synchronously — prevents double-start on rapid cycles (same as BUG-114 fix)
     this.wakeWordActive = false;
-    const mgr = this.porcupineManager;
-    this.porcupineManager = null;
-    mgr.stop().catch(() => {});
-    mgr.delete().catch(() => {});
+    this.wakeWordSubscription?.remove();
+    this.wakeWordSubscription = null;
+    try {
+      await WakeWord.stopListening();
+    } catch {
+      // Ignore — module may already be stopped
+    }
     console.log('[VoiceEngine] wake word listener stopped');
   }
 
@@ -381,9 +375,12 @@ export class VoiceEngine {
         console.log('[VoiceEngine] reflex answered voice Q:', reflexAnswer.slice(0, 50));
         this.ttsService?.speak(reflexAnswer);
         this.triggerEngine.notifySpoken();
-        // Record in alert history so the AI knows this was said on the next real call
+        // Record in alert history so the AI knows this was said on the next real call.
+        // Intentionally omit urgency_level — applyAIResponse checks it with a truthy
+        // test and 'none' is truthy, which would incorrectly reset current_risk to 'low'
+        // even if the actual cooking risk is medium/high.
         CookingStateEngine.getInstance().applyAIResponse(
-          { response: reflexAnswer, urgency_level: 'none' },
+          { response: reflexAnswer },
           'normal',
         );
         return;

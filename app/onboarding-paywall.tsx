@@ -256,7 +256,7 @@ export default function OnboardingPaywall() {
           [{ text: "Let's Cook!", onPress: () => router.replace('/(app)/') }]
         );
       } else {
-        router.replace('/(app)');
+        router.replace('/(app)/');
       }
     } catch (err: any) {
       if (!err.userCancelled) {
@@ -321,7 +321,7 @@ export default function OnboardingPaywall() {
               <Text style={{ color: ORANGE }}>eating better.</Text>
             </Text>
             <Text style={pw.heroSub}>
-              {'ChefAI guides you in real time,\nso every meal is a step\ntowards a better you.'}
+              {'Solis guides you in real time,\nso every meal is a step\ntowards a better you.'}
             </Text>
           </View>
           {/* Food visual */}

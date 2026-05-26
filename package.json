@@ -16,7 +16,6 @@
   },
   "dependencies": {
     "@expo/vector-icons": "~14.0.4",
-    "@picovoice/porcupine-react-native": "^3.0.2",
     "@react-native-async-storage/async-storage": "1.23.1",
     "@supabase/supabase-js": "^2.45.4",
     "expo": "~52.0.0",
@@ -46,6 +45,7 @@
   "devDependencies": {
     "@babel/core": "^7.24.0",
     "@opentelemetry/api": "*",
+    "@types/jpeg-js": "^0.3.7",
     "@types/react": "~18.3.12",
     "@typescript-eslint/eslint-plugin": "^7.18.0",
     "@typescript-eslint/parser": "^7.18.0",
@@ -54,17 +54,15 @@
     "eslint": "^8.57.0",
     "eslint-plugin-react": "^7.35.0",
     "eslint-plugin-react-hooks": "^4.6.2",
-    "typescript": "^5.3.3",
-    "@types/jpeg-js": "^0.3.7",
-    "expo-dev-client": "~5.0.20"
+    "expo-dev-client": "~5.0.20",
+    "typescript": "^5.3.3"
   },
   "private": true,
   "expo": {
     "install": {
       "exclude": [
         "react-native-vision-camera",
-        "react-native-purchases",
-        "@picovoice/porcupine-react-native"
+        "react-native-purchases"
       ]
     }
   }

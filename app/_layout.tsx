@@ -6,7 +6,7 @@
 //  BUG-173: profile select lists explicit columns.
 //  BUG-174: clearProfile/clearUserId/clearAccessToken race fix.
 //  ONBOARDING: pre-auth onboarding gate (screens 1–4) before auth.
-//  PREFS FLUSH: onboarding dietary prefs written to user_profiles.dietary_needs
+//  PREFS FLUSH: onboarding dietary prefs written to profiles.dietary_needs
 //               after the first profile load post-login.
 //  ONBOARDING5: post-consent paywall onboarding gate (screen 5).
 //               Shown once after consent; sets ONBOARDING5_KEY when dismissed.
@@ -41,7 +41,7 @@ const PROFILE_COLUMNS = [
 
 /**
  * Flushes pending onboarding dietary prefs (from screen 4) into
- * user_profiles.dietary_needs the first time the profile loads after login.
+ * profiles.dietary_needs the first time the profile loads after login.
  * Never overwrites prefs the user set later via Settings.
  */
 async function flushOnboardingPrefs(userId: string, currentDietaryNeeds: string): Promise<string | null> {
@@ -63,7 +63,7 @@ async function flushOnboardingPrefs(userId: string, currentDietaryNeeds: string)
     }
 
     const { error } = await supabase
-      .from('user_profiles')
+      .from('profiles')
       .update({ dietary_needs })
       .eq('id', userId);
 
@@ -143,7 +143,7 @@ export default function RootLayout() {
           if (PROFILE_FETCH_EVENTS.has(event)) {
             const fetchingForUserId = s.user.id;
             const { data: profile } = await supabase
-              .from('user_profiles')
+              .from('profiles')
               .select(PROFILE_COLUMNS)
               .eq('id', fetchingForUserId)
               .single();

@@ -108,6 +108,11 @@ interface InternalState {
   // Included in AI prompts so responses reference THIS dish's cues, not generic text.
   sensory_targets: string | null;
 
+  // Equipment selected by user on the ingredients screen.
+  // e.g. ['Cast iron pan', 'Induction'] — included in all live AI payloads
+  // so the AI adjusts timing, heat guidance, and observations accordingly.
+  equipment: string[];
+
   // Alert history
   alerts_issued:     AlertRecord[];
 
@@ -148,6 +153,7 @@ export class CookingStateEngine {
     skill_level:        string;
     first_step:         RecipeStep;
     session_started_at: number;
+    equipment?:         string[];
   }): void {
     const now = Date.now();
     this.s = {
@@ -185,6 +191,7 @@ export class CookingStateEngine {
       // ARCH-I: dish-level tracking starts empty, accumulates all session
       dish_ingredients_added: [],
       sensory_targets:        null,
+      equipment:              params.equipment ?? [],
       alerts_issued:      [],
       step_interventions: 0,
       last_advice_category:    null,
@@ -330,6 +337,8 @@ export class CookingStateEngine {
         last_said:    last_alert,
         // FIX-6: dish-specific sensory targets so AI answers reference this dish
         ...(s.sensory_targets ? { sensory_targets: s.sensory_targets } : {}),
+        // Equipment: adjusts AI timing and technique answers per cookware
+        ...(s.equipment.length > 0 ? { equipment: s.equipment.join(', ') } : {}),
         transcript,
       };
     }
@@ -367,6 +376,9 @@ export class CookingStateEngine {
         user_momentum:    s.user_momentum,
         last_said:        last_alert,
         interventions:    s.step_interventions,
+        // Equipment: critical for heat correction — cast iron holds heat much
+        // longer than nonstick; induction responds instantly vs gas flame.
+        ...(s.equipment.length > 0 ? { equipment: s.equipment.join(', ') } : {}),
       };
     }
 
@@ -412,6 +424,8 @@ export class CookingStateEngine {
       risk_trend:     s.inferred.risk_trend,
       // FIX-6: dish-specific sensory targets so AI answers reference this dish
       ...(s.sensory_targets ? { sensory_targets: s.sensory_targets } : {}),
+      // Equipment: adjusts observations and timing for actual cookware in use
+      ...(s.equipment.length > 0 ? { equipment: s.equipment.join(', ') } : {}),
     };
   }
 

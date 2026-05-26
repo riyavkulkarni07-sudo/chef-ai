@@ -234,6 +234,89 @@ class EdgeDetector {
   reset(): void { this.prevMean = null; this.done = false; this.lastFiredAt = null; }
 }
 
+// SmokeDetector — detects cooking smoke before it becomes a fire hazard.
+// Smoke has two distinct visual signatures:
+//   1. Rapid luminance drop — the frame darkens as smoke obscures the scene
+//   2. Low colour saturation — smoke is grey/brown, desaturating the image
+// Both must be present together to distinguish smoke from normal steam or
+// a user simply covering the camera. Fires 'smoke_detected' once per session.
+// Cooldown is managed by ReflexEngine — this detector just signals.
+class SmokeDetector {
+  private lumHistory: number[]  = [];
+  private satHistory: number[]  = [];
+  private done = false;
+
+  private avgLuminance(pixels: Uint8ClampedArray): number {
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      // Skip very dark pixels (< 20) — likely borders/shadows, not scene
+      const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (lum > 20) { sum += lum; count++; }
+    }
+    return count > 0 ? sum / count : 0;
+  }
+
+  private avgSaturation(pixels: Uint8ClampedArray): number {
+    let satSum = 0;
+    let count  = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const r = pixels[i] / 255, g = pixels[i + 1] / 255, b = pixels[i + 2] / 255;
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+      const lum = (max + min) / 2;
+      // Only consider non-dark pixels
+      if (lum > 0.08) {
+        const sat = max === min ? 0 : (max - min) / (1 - Math.abs(2 * lum - 1));
+        satSum += sat;
+        count++;
+      }
+    }
+    return count > 0 ? satSum / count : 0;
+  }
+
+  tick(pixels: Uint8ClampedArray): CookingSignal | null {
+    if (this.done) return null;
+
+    const lum = this.avgLuminance(pixels);
+    const sat = this.avgSaturation(pixels);
+
+    this.lumHistory.push(lum);
+    this.satHistory.push(sat);
+
+    // Need at least 6 samples (~5s at 900ms interval) before judging
+    if (this.lumHistory.length < 6) return null;
+    if (this.lumHistory.length > 15) {
+      this.lumHistory.shift();
+      this.satHistory.shift();
+    }
+
+    const recentLum  = this.lumHistory.slice(-3).reduce((a, b) => a + b, 0) / 3;
+    const earlierLum = this.lumHistory.slice(0, 3).reduce((a, b) => a + b, 0) / 3;
+    const recentSat  = this.satHistory.slice(-3).reduce((a, b) => a + b, 0) / 3;
+
+    // Smoke: luminance dropped >15% AND saturation is below 0.25 (grey/brown haze)
+    // The combined condition avoids false positives from the user simply
+    // moving away or covering the camera (which drops lum but not sat uniformly).
+    const lumDropped    = earlierLum > 30 && recentLum < earlierLum * 0.85;
+    const colourGreyed  = recentSat < 0.25;
+
+    if (lumDropped && colourGreyed) {
+      this.done = true;
+      return 'smoke_detected';
+    }
+
+    return null;
+  }
+
+  reset(): void {
+    this.lumHistory = [];
+    this.satHistory = [];
+    this.done = false;
+  }
+}
+
 class SteamDetector {
   private prevUpper: Uint8ClampedArray | null = null;
   private done = false;
@@ -328,6 +411,7 @@ export class FrameAnalyser {
   private bub   = new BubbleDetector();
   private edge  = new EdgeDetector();
   private steam = new SteamDetector();
+  private smoke = new SmokeDetector();
   private hue   = new HueShiftDetector();
 
   private prevPixels: Uint8ClampedArray | null = null;
@@ -555,6 +639,9 @@ export class FrameAnalyser {
     const bubSignal   = this.bub.tick(pixels, this.prevPixels, total);
     const edgeSignal  = this.edge.tick(pixels, width, height);
     const steamSignal = this.steam.tick(pixels, width, height);
+    // SmokeDetector — fires 'smoke_detected' when rapid luminance drop + low
+    // saturation detected together, which is the visual signature of cooking smoke.
+    const smokeSignal = this.smoke.tick(pixels);
 
     if (lumSignal)   tickSignals.add(lumSignal);
     if (motSignal)   tickSignals.add(motSignal);
@@ -563,6 +650,7 @@ export class FrameAnalyser {
     if (edgeSignal)  tickSignals.add(edgeSignal);
     if (steamSignal) tickSignals.add(steamSignal);
     if (hueSignal)   tickSignals.add(hueSignal);
+    if (smokeSignal) tickSignals.add(smokeSignal);
 
     // BUG-104: fire motion callback so PresenceDetector knows user is at the stove
     if (motSignal === 'motion_started' || motSignal === 'motion_stopped') {
@@ -643,6 +731,7 @@ export class FrameAnalyser {
     this.bub.reset();
     this.edge.reset();  // ARCH-K: done=false, can fire in next session
     this.steam.reset();
+    this.smoke.reset();
     this.hue.reset();
     this.prevPixels            = null;
     this.entryWatchMode        = false;

@@ -13,6 +13,7 @@ import { useRouter, useLocalSearchParams } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useUserStore } from '../../src/stores/userStore';
 import { useSessionStore } from '../../src/stores/sessionStore';
+import { supabase } from '../../src/services/supabase';
 import { logEvent } from '../../src/services/analytics';
 import { getDishById } from '../../src/data/dishCatalog';
 import dishImageMap from '../../src/data/dishImages.json';
@@ -60,7 +61,7 @@ function buildObservations(substitutionNote: string | null, stepsComp: number, s
     obs.push(`Total cook time: ${durationMin} minute${durationMin !== 1 ? 's' : ''}.`);
   }
   if (obs.length === 0) {
-    obs.push('Session completed. ChefAI monitored heat, timing and consistency throughout.');
+    obs.push('Session completed. Solis monitored heat, timing and consistency throughout.');
   }
   return obs.slice(0, 3);
 }
@@ -110,8 +111,35 @@ export default function NutritionSummaryScreen() {
   const fetchNutrition = useCallback(async () => {
     setLoading(true);
     try {
-      const token = useUserStore.getState().accessToken;
+      const token   = useUserStore.getState().accessToken;
+      const dietary = useUserStore.getState().profile?.dietary_needs ?? '';
       if (!token || !SUPABASE_URL) { setNutrition(buildDefaultNutrition()); return; }
+
+      // ── Cache key — must include dietary because a vegetarian gets different
+      //   estimates to an omnivore cooking the same dish at the same servings.
+      //   Normalise strings to lowercase/trimmed so "Vegetarian" === "vegetarian".
+      const normDietary = dietary.trim().toLowerCase();
+      const nutritionKey = [
+        'nutrition',
+        (dishName    ?? '').trim().toLowerCase().replace(/\s+/g, '_'),
+        (variantName ?? '').trim().toLowerCase().replace(/\s+/g, '_'),
+        String(requestedServings),
+        normDietary || 'any',
+      ].join('__');
+
+      // ── Cache read ─────────────────────────────────────────────────────────
+      const { data: cached, error: cacheErr } = await supabase
+        .from('nutrition_cache')
+        .select('nutrition')
+        .eq('cache_key', nutritionKey)
+        .maybeSingle();
+
+      if (!cacheErr && cached?.nutrition) {
+        setNutrition(cached.nutrition as NutritionData);
+        return; // served from cache — no API call
+      }
+
+      // ── API call ───────────────────────────────────────────────────────────
       const res = await fetch(`${SUPABASE_URL}/functions/v1/chef-ai`, {
         method:  'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
@@ -119,15 +147,27 @@ export default function NutritionSummaryScreen() {
           trigger_type: 'nutrition_summary', session_id: sessionId,
           recipe_steps: [], step_index: 0, stream: false,
           nutrition_request: {
-            dish: dishName, variant: variantName,
-            servings: requestedServings,
-            dietary_needs: useUserStore.getState().profile?.dietary_needs ?? '',
+            dish:          dishName,
+            variant:       variantName,
+            servings:      requestedServings,
+            dietary_needs: dietary,
           },
         }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      setNutrition(data.nutrition ?? buildDefaultNutrition());
+      const data      = await res.json();
+      const nutrition = data.nutrition ?? buildDefaultNutrition();
+      setNutrition(nutrition);
+
+      // ── Cache write — fire-and-forget, non-blocking ────────────────────────
+      // Use upsert so re-runs don't create duplicate rows.
+      supabase.from('nutrition_cache').upsert({
+        cache_key: nutritionKey,
+        nutrition,
+      }, { onConflict: 'cache_key' }).then(({ error }) => {
+        if (error) console.warn('[nutrition] cache write failed:', error.message);
+      });
+
     } catch {
       setNutrition(buildDefaultNutrition());
     } finally {

@@ -105,7 +105,7 @@ export default function PaywallScreen() {
 
       if (activated) {
         Alert.alert(
-          'Welcome to ChefAI!',
+          'Welcome to Solis!',
           'Your subscription is active. Start cooking.',
           [{ text: "Let's go", onPress: () => router.replace('/(app)/') }]
         );
@@ -185,7 +185,7 @@ export default function PaywallScreen() {
 
       <View style={styles.header}>
         <Text style={styles.emoji}>🍳</Text>
-        <Text style={styles.title}>ChefAI</Text>
+        <Text style={styles.title}>Solis</Text>
         <Text style={styles.subtitle}>
           Cook better with a real-time AI chef watching over your shoulder.
         </Text>

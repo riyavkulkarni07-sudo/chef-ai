@@ -22,15 +22,15 @@
 module.exports = {
   expo: {
     owner: 'riyakulkarni',
-    name:    'ChefAI',
+    name:    'Solis',
     slug:    'chefai',
     version: '1.0.0',
     scheme:  'chefai',
     orientation: 'portrait',
     icon:    './assets/icon.png',
     userInterfaceStyle: 'dark',
-    // BUG-12: false — Porcupine v3 uses legacy bridge, incompatible with New Arch.
-    // Re-enable when @picovoice/porcupine-react-native ships TurboModule support.
+    // newArchEnabled: false — our native WakeWordModule uses the legacy bridge.
+    // Re-enable once all native modules support the New Architecture (TurboModules).
     newArchEnabled: false,
     splash: {
       image:           './assets/splash.png',
@@ -43,9 +43,9 @@ module.exports = {
       buildNumber:      '1',
       infoPlist: {
         NSCameraUsageDescription:
-          'ChefAI uses the camera to watch the pan and guide you in real time.',
+          'Solis uses the camera to watch the pan and guide you in real time.',
         NSMicrophoneUsageDescription:
-          'ChefAI listens for your voice commands and the "Hey Chef" wake word.',
+          'Solis listens for your voice commands and the "Hey Chef" wake word.',
         // BUG-14: justification string, not "we don't use this"
         NSPhotoLibraryUsageDescription:
           'Required for camera access on some iOS device configurations.',
@@ -53,7 +53,7 @@ module.exports = {
         // Without this key the app crashes on Voice.start() — the OS refuses to
         // show the permission prompt and throws an exception instead.
         NSSpeechRecognitionUsageDescription:
-          'ChefAI listens to your voice to answer cooking questions hands-free.',
+          'Solis listens to your voice to answer cooking questions hands-free.',
         UIBackgroundModes: ['audio'],
       },
     },
@@ -79,8 +79,9 @@ module.exports = {
       'expo-router',
       'expo-secure-store',
       // BUG-15: expo-av plugin required for iOS audio session configuration.
-      // Without it, audio ducks/cuts when the screen locks during a cooking session.
       'expo-av',
+      // OpenWakeWord native module — injects Kotlin files + ONNX models into Android build
+      './plugins/withWakeWord',
       [
         'expo-build-properties',
         {
@@ -91,10 +92,10 @@ module.exports = {
       [
         'react-native-vision-camera',
         {
-          cameraPermissionText:     'ChefAI uses the camera to watch the pan.',
+          cameraPermissionText:     'Solis uses the camera to watch the pan.',
           // BUG-13: microphonePermissionText added — VisionCamera v4 requests mic access.
           // Without this string, iOS shows an empty permission dialog → App Store rejection.
-          microphonePermissionText: 'ChefAI uses the microphone for voice commands.',
+          microphonePermissionText: 'Solis uses the microphone for voice commands.',
         },
       ],
     ],

@@ -85,7 +85,7 @@ export default function LoginScreen() {
       >
         <View style={styles.header}>
           <Text style={styles.logo}>🍳</Text>
-          <Text style={styles.title}>ChefAI</Text>
+          <Text style={styles.title}>Solis</Text>
           <Text style={styles.subtitle}>Sign in to your account</Text>
         </View>
 

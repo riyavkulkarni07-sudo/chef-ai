@@ -75,6 +75,10 @@ interface SessionState {
   currentStepIndex:          number;
   servings:                  number;
   substitutionNote:          string | null;
+  // Equipment selected by user on dish-ingredients screen.
+  // Stored here so cooking-session and CookingStateEngine can read it.
+  // Cleared on session end so it doesn't bleed into the next cook.
+  equipment:                 string[];
   isInStandby:               boolean;
 
   setSubscription:             (sub: SubscriptionState) => void;
@@ -103,6 +107,7 @@ interface SessionState {
 
   setServings:                 (n: number) => void;
   setSubstitutionNote:         (note: string | null) => void;
+  setEquipment:                (equipment: string[]) => void;
 
   enterStandby:                () => void;
   exitStandby:                 () => void;
@@ -141,6 +146,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
   isInStandby:              false,
   servings:                 MIN_SERVINGS,
   substitutionNote:         null,
+  equipment:                [],
 
   // ── Subscription ────────────────────────────────────────────────────────────
 
@@ -212,6 +218,8 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     isInStandby:      false,
     // BUG-62: substitutionNote cleared — previous cook's sub doesn't bleed in
     substitutionNote: null,
+    // equipment is intentionally NOT cleared here — it was set just before
+    // startSession fires (in dish-ingredients) and must survive into the session.
   }),
 
   endSession: () => set({
@@ -222,6 +230,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     isInStandby:              false,
     customRecipe:             null,
     substitutionNote:         null,
+    equipment:                [],
     prefetchedIngredients:    null,
     ingredientsPrefetchState: 'idle',
     ingredientRequestId:      null,
@@ -241,6 +250,8 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
 
   setSubstitutionNote: (note) => set({ substitutionNote: note }),
 
+  setEquipment: (equipment) => set({ equipment }),
+
   // ── Standby ──────────────────────────────────────────────────────────────────
 
   enterStandby: () => set({ isInStandby: true }),
@@ -259,6 +270,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     isInStandby:              false,
     customRecipe:             null,
     substitutionNote:         null,
+    equipment:                [],
     prefetchedIngredients:    null,
     ingredientsPrefetchState: 'idle',
     ingredientRequestId:      null,

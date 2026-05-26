@@ -51,7 +51,7 @@ const PRIVACY_POINTS = [
   {
     icon:  '🔞',
     title: 'Age requirement',
-    body:  'ChefAI requires you to be 13 or older. No data is collected from children under 13.',
+    body:  'Solis requires you to be 13 or older. No data is collected from children under 13.',
   },
 ];
 
@@ -70,9 +70,9 @@ export default function ConsentScreen() {
     try {
       const now = new Date().toISOString();
 
-      // 1. Update user_profiles in DB — permanent record with timestamp
+      // 1. Update profiles in DB — permanent record with timestamp
       const { error: profileErr } = await supabase
-        .from('user_profiles')
+        .from('profiles')
         .update({ consent_given: true, consent_given_at: now })
         .eq('id', storedUserId);
 
@@ -114,7 +114,7 @@ export default function ConsentScreen() {
         <View style={styles.header}>
           <Text style={styles.title}>Before we start</Text>
           <Text style={styles.subtitle}>
-            ChefAI uses your camera and microphone to guide you in real time.
+            Solis uses your camera and microphone to guide you in real time.
             Here is exactly what we do — and don't do — with your data.
           </Text>
         </View>
@@ -133,7 +133,7 @@ export default function ConsentScreen() {
         <View style={styles.policyNote}>
           <Text style={styles.policyNoteText}>
             Full privacy policy available at chefai.app/privacy. By continuing,
-            you confirm you have read and understood how ChefAI uses your data.
+            you confirm you have read and understood how Solis uses your data.
           </Text>
         </View>
 

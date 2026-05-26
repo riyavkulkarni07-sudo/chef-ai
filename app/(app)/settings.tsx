@@ -85,7 +85,7 @@ export default function SettingsScreen() {
       };
 
       const { error } = await supabase
-        .from('user_profiles')
+        .from('profiles')
         .update(updates)
         .eq('id', storedUserId);
 
@@ -152,10 +152,10 @@ export default function SettingsScreen() {
         )}
       </View>
 
-      {/* ChefAI voice */}
+      {/* Solis voice */}
       <View style={styles.section}>
-        <Text style={styles.sectionTitle}>ChefAI voice</Text>
-        <Text style={styles.sectionHint}>How much should ChefAI talk during cooking?</Text>
+        <Text style={styles.sectionTitle}>Solis voice</Text>
+        <Text style={styles.sectionHint}>How much should Solis talk during cooking?</Text>
         <View style={styles.optionGroup}>
           {(['quiet', 'balanced', 'chatty'] as const).map(level => (
             <TouchableOpacity
@@ -195,7 +195,7 @@ export default function SettingsScreen() {
       {/* Alert sensitivity */}
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>Alert sensitivity</Text>
-        <Text style={styles.sectionHint}>How quickly ChefAI warns you about potential issues</Text>
+        <Text style={styles.sectionHint}>How quickly Solis warns you about potential issues</Text>
         <View style={styles.optionGroup}>
           {(['low', 'normal', 'high'] as const).map(level => (
             <TouchableOpacity
@@ -228,7 +228,7 @@ export default function SettingsScreen() {
       {/* Cuisine preferences */}
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>Cuisine preferences</Text>
-        <Text style={styles.sectionHint}>ChefAI tailors guidance to your favourites</Text>
+        <Text style={styles.sectionHint}>Solis tailors guidance to your favourites</Text>
         <View style={styles.cuisineGrid}>
           {CUISINE_OPTIONS.map(cuisine => (
             <TouchableOpacity
@@ -261,7 +261,7 @@ export default function SettingsScreen() {
         <View style={styles.toggleRow}>
           <View style={styles.toggleInfo}>
             <Text style={styles.toggleLabel}>Anonymous analytics</Text>
-            <Text style={styles.toggleHint}>Helps us improve ChefAI. Session ID only — never your account.</Text>
+            <Text style={styles.toggleHint}>Helps us improve Solis. Session ID only — never your account.</Text>
           </View>
           <Switch
             value={analyticsEnabled}
@@ -294,7 +294,7 @@ export default function SettingsScreen() {
         <Text style={styles.deleteButtonText}>Delete all my data</Text>
       </TouchableOpacity>
 
-      <Text style={styles.version}>ChefAI v1.0.0</Text>
+      <Text style={styles.version}>Solis v1.0.0</Text>
 
     </ScrollView>
   );

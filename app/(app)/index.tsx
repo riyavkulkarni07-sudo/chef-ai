@@ -313,12 +313,16 @@ export default function HomeScreen() {
               })()}.</Text>
             <Text style={styles.greetingSub}>Ready to cook something amazing?</Text>
           </View>
-          <View style={styles.avatarWrap}>
+          <TouchableOpacity
+            style={styles.avatarWrap}
+            onPress={() => router.push('/(app)/profile')}
+            activeOpacity={0.8}
+          >
             <View style={styles.avatarGlow} />
             <View style={styles.avatar}>
               <Text style={styles.avatarText}>{avatarLetter}</Text>
             </View>
-          </View>
+          </TouchableOpacity>
         </View>
 
         {/* ── Search ── */}
