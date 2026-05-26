@@ -425,6 +425,8 @@ export default function CookingSessionScreen() {
       cooking_phase:      extras.cooking_phase      ?? null,
       risk_level:         extras.risk_level         ?? null,
       message_hint:       extras.message_hint       ?? null,
+      // TACTILE-1: pass through to edge function when set
+      ...(extras.is_tactile_question ? { is_tactile_question: true } : {}),
     };
   }, [getSessionHistory]);
 
@@ -833,12 +835,14 @@ export default function CookingSessionScreen() {
       );
       if (!policy.should_call_ai) { TriggerEngine.getInstance().onResponseReceived(); return; }
       const payload = buildPayload(event.type, {
-        frame_base64:  event.frame       ?? null,
-        transcript:    event.transcript  ?? null,
-        urgency:       event.urgency     ?? null,
-        cooking_phase: (event as any).cooking_phase ?? null,
-        risk_level:    (event as any).risk_level    ?? null,
-        message_hint:  (event as any).message_hint  ?? null,
+        frame_base64:        event.frame                    ?? null,
+        transcript:          event.transcript               ?? null,
+        urgency:             event.urgency                  ?? null,
+        cooking_phase:       (event as any).cooking_phase  ?? null,
+        risk_level:          (event as any).risk_level     ?? null,
+        message_hint:        (event as any).message_hint   ?? null,
+        // TACTILE-1: forward flag so buildPayload passes it to the edge function
+        is_tactile_question: (event as any).is_tactile_question ?? undefined,
       });
       aiInFlightRef.current = true;
       // BUG-7: capture risk level before the call so we can compare after

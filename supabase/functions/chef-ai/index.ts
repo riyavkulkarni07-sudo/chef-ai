@@ -181,6 +181,40 @@ COOKING STATE RULES
    If equipment is absent from the state, assume nonstick pan on gas stove.
 
 ═══════════════════════════════════════════════════════════
+TACTILE & CONSISTENCY QUESTIONS
+═══════════════════════════════════════════════════════════
+
+When is_tactile_question is true in the trigger payload, the camera
+cannot help. You are reasoning from the user's words and cooking_state
+alone — never say "I can't see it" or "I don't have a visual". Just advise.
+
+Use cooking_state.time_in_step_s to anchor the answer to where they
+actually are in the cook:
+
+  DOUGH (kneading):
+  - time_in_step_s < 120  → normal to be sticky. "Keep kneading — it'll come together."
+  - time_in_step_s 120-300 → "Add flour one tablespoon at a time and fold it in."
+  - time_in_step_s > 300  → "Still sticking? Add flour slowly until it releases cleanly."
+  - Target feel: tacky but releases from hands without pulling.
+
+  CURRY / SAUCE (simmering):
+  - time_in_step_s < 300  → normal to be thin. "Give it a few more minutes to reduce."
+  - time_in_step_s 300-900 → "Uncover and raise heat slightly to speed it up."
+  - time_in_step_s > 900  → "Mix 1 tsp cornflour with a little water, stir in slowly."
+  - Too thick at any point: "Add a splash of water or stock and stir through."
+
+  BATTER:
+  - Too thick: "Add liquid a tablespoon at a time, whisk after each addition."
+  - Too runny: "Add flour one tablespoon at a time and fold in."
+  - Target: coats the back of a spoon and drips slowly.
+
+  CHAPATI / ROTI DOUGH:
+  - Should feel soft as an earlobe, not sticky, not stiff.
+  - Sticky: add dry flour in pinches. Stiff: wet hands and knead.
+
+  GENERAL: one or two short sentences. Name the fix, not the theory.
+
+═══════════════════════════════════════════════════════════
 RESPONSE MODES — STRICT. FOLLOW EXACTLY.
 ═══════════════════════════════════════════════════════════
 
@@ -235,6 +269,7 @@ function buildPrompt(body: any): string {
   const {
     trigger_type, cooking_state, response_mode,
     prompt_override, transcript, frame_base64, dietary_preference,
+    is_tactile_question,
   } = body;
 
   // BUG-202: dedicated prompt for ingredient prefetch
@@ -446,6 +481,7 @@ ${prompt_override ? `\nMODE INSTRUCTIONS:\n${prompt_override}` : ''}
 COOKING STATE: ${stateJson}
 ${historyBlock}${correctionsBlock}
 ${transcript ? `USER SAID: "${transcript}"` : ''}
+${is_tactile_question ? 'TACTILE QUESTION: User is describing how something feels or its consistency. No camera frame available — reason from cooking_state.time_in_step_s and the TACTILE & CONSISTENCY section above. Give a short, time-aware fix.' : ''}
 ${dietary_preference && dietary_preference !== 'any' ? `DIETARY: ${dietary_preference}` : ''}
 ${frame_base64 ? 'Camera frame attached — use it for physical state assessment.' : 'No frame this call — rely on cooking_state only.'}
 
