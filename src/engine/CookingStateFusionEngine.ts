@@ -33,11 +33,20 @@ export type CookingSignal =
 
 export type RiskLevel = 'low' | 'medium' | 'high';
 
+// INTENSITY-1: per-detector reading with intensity + trend.
+// Passed to CookingStateEngine so buildLLMState can include richer signal context.
+export interface SignalReading {
+  intensity:  number;  // 0.0-1.0, normalized per detector
+  trend:      'rapidly_increasing' | 'increasing' | 'stable' | 'decreasing' | 'rapidly_decreasing';
+  delta_60s:  number;  // intensity change over last ~6 ticks (≈5.4s at 900ms)
+}
+
 export interface CookingState {
-  phase:     CookingPhase;
-  riskLevel: RiskLevel;
-  stability: number;       // 0.0 – 1.0
-  frameData: string | null;
+  phase:           CookingPhase;
+  riskLevel:       RiskLevel;
+  stability:       number;       // 0.0 – 1.0
+  frameData:       string | null;
+  signal_readings: Record<string, SignalReading>;  // INTENSITY-1
 }
 
 type OnStateChange = (state: CookingState) => void;
@@ -81,6 +90,19 @@ export class CookingStateFusionEngine {
   private onState:   OnStateChange | null = null;
   private lastPhase: CookingPhase = 'idle';
   private lastFrame: string | null = null;
+  // INTENSITY-1: rolling buffer of per-detector intensity maps for trend tracking.
+  // Stores last 6 ticks (~5.4s at 900ms). NOT reset on phase transitions —
+  // intensity trends across phases carry useful information (e.g. oil temp
+  // doesn't reset when we transition from heating to sauteing).
+  private intensityBuffer: Array<Map<string, number>> = [];
+
+  // SIGNAL-HISTORY-1: snapshot buffer for temporal continuity.
+  // Stores a compact snapshot of signal_readings every ~10s (every 11th tick
+  // at 900ms = 9.9s). Last 6 snapshots = ~60s of detector history.
+  // Gives GPT a trajectory ("was 0.06 two minutes ago, now 0.71") rather than
+  // just the current moment. Sent to CookingStateEngine via getSignalHistory().
+  private signalHistoryBuffer: Array<{ t_s: number; readings: Record<string, { i: number; tr: string }> }> = [];
+  private signalHistoryTickCount = 0;
 
   private constructor() {}
 
@@ -99,10 +121,13 @@ export class CookingStateFusionEngine {
   }
 
   reset(): void {
-    this.window    = [];
-    this.frameLog  = [];
-    this.lastPhase = 'idle';
-    this.lastFrame = null;
+    this.window               = [];
+    this.frameLog             = [];
+    this.lastPhase            = 'idle';
+    this.lastFrame            = null;
+    this.intensityBuffer      = [];
+    this.signalHistoryBuffer  = [];
+    this.signalHistoryTickCount = 0;
   }
 
   // ARCH-K: resetForSession() resets the engine for a new cooking session.
@@ -126,10 +151,19 @@ export class CookingStateFusionEngine {
     this.lastFrame = frame;
   }
 
+  // SIGNAL-HISTORY-1: returns the last 6 snapshots (oldest first) for
+  // inclusion in buildLLMState. Each snapshot is ~10s apart, giving GPT
+  // a ~60s trajectory of detector readings to reason from.
+  getSignalHistory(): Array<{ t_s: number; readings: Record<string, { i: number; tr: string }> }> {
+    return this.signalHistoryBuffer;
+  }
+
   // BUG-98: second parameter accepts frameData from FrameAnalyser.
   // Previously FrameAnalyser called setLastFrame() separately; the two calls
   // could race. Now the frame is passed atomically with the signals.
-  tick(signals: Set<CookingSignal>, frameData?: string | null): void {
+  // INTENSITY-1: third parameter accepts per-detector intensity readings for
+  // trend tracking across the rolling buffer.
+  tick(signals: Set<CookingSignal>, frameData?: string | null, intensities?: Map<string, number>): void {
     if (frameData !== undefined) this.lastFrame = frameData || null;
 
     this.window.push(signals);
@@ -137,6 +171,50 @@ export class CookingStateFusionEngine {
     if (this.window.length > WINDOW_SIZE) {
       this.window.shift();
       this.frameLog.shift();
+    }
+
+    // INTENSITY-1: update intensity buffer and compute trends
+    const signal_readings: Record<string, SignalReading> = {};
+    if (intensities && intensities.size > 0) {
+      this.intensityBuffer.push(intensities);
+      if (this.intensityBuffer.length > 6) this.intensityBuffer.shift();
+
+      for (const [key, current] of intensities) {
+        // Compare against oldest reading in buffer for ~60s delta
+        const oldest = this.intensityBuffer[0]?.get(key) ?? current;
+        const delta  = current - oldest;
+        let trend: SignalReading['trend'] = 'stable';
+        if      (delta >  0.15) trend = 'rapidly_increasing';
+        else if (delta >  0.05) trend = 'increasing';
+        else if (delta < -0.15) trend = 'rapidly_decreasing';
+        else if (delta < -0.05) trend = 'decreasing';
+        // Only include detectors with meaningful activity to keep prompt lean
+        if (current > 0.02 || Math.abs(delta) > 0.02) {
+          signal_readings[key] = {
+            intensity: Math.round(current * 1000) / 1000,
+            trend,
+            delta_60s: Math.round(delta * 1000) / 1000,
+          };
+        }
+      }
+
+      // SIGNAL-HISTORY-1: snapshot every 11th tick (~9.9s at 900ms).
+      // Only snapshot when at least one detector is active — avoids storing
+      // empty snapshots during idle periods before cooking starts.
+      this.signalHistoryTickCount++;
+      if (this.signalHistoryTickCount >= 11 && Object.keys(signal_readings).length > 0) {
+        this.signalHistoryTickCount = 0;
+        const snapshot: { t_s: number; readings: Record<string, { i: number; tr: string }> } = {
+          t_s:      Math.round(Date.now() / 1000),
+          readings: {},
+        };
+        for (const [k, v] of Object.entries(signal_readings)) {
+          // Compact format: only intensity + trend (delta_60s redundant in history)
+          snapshot.readings[k] = { i: v.intensity, tr: v.trend };
+        }
+        this.signalHistoryBuffer.push(snapshot);
+        if (this.signalHistoryBuffer.length > 6) this.signalHistoryBuffer.shift();
+      }
     }
 
     // BUG-73: was >= 2, now >= 1 — first real signal fires immediately
@@ -198,10 +276,11 @@ export class CookingStateFusionEngine {
     const latestFrame = [...this.frameLog].reverse().find(f => f !== null) ?? null;
 
     const state: CookingState = {
-      phase:     detectedPhase,
+      phase:           detectedPhase,
       riskLevel,
       stability,
-      frameData: latestFrame,
+      frameData:       latestFrame,
+      signal_readings,
     };
 
     this.lastPhase = detectedPhase;

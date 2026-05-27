@@ -19,6 +19,8 @@
 //          so the AI understands trajectory, not just current state.
 
 import type { CookingPhase } from './CookingStateFusionEngine';
+import type { SignalReading } from './CookingStateFusionEngine';
+import { CookingStateFusionEngine } from './CookingStateFusionEngine';
 import type { RecipeStep } from '../types';
 
 // ─── Strict enums ─────────────────────────────────────────────────────────────
@@ -127,6 +129,16 @@ interface InternalState {
   // Temporal anchors
   session_started_at: number;
   step_started_at:    number;
+
+  // INTENSITY-1: latest signal readings from CookingStateFusionEngine.
+  // Updated on every FrameAnalyser tick via updateSignalReadings().
+  // Included in buildLLMState so GPT receives intensity + trend per detector.
+  signal_readings: Record<string, SignalReading>;
+
+  // SIGNAL-HISTORY-1: last 6 snapshots of signal_readings taken every ~10s.
+  // Gives GPT temporal trajectory ("was low 60s ago, now high and rising")
+  // rather than just the current snapshot. Updated via updateSignalReadings().
+  signal_history: Array<{ t_s: number; readings: Record<string, { i: number; tr: string }> }>;
 }
 
 // ─── CookingStateEngine ───────────────────────────────────────────────────────
@@ -199,6 +211,8 @@ export class CookingStateEngine {
       user_momentum:           false,
       session_started_at: params.session_started_at,
       step_started_at:    now,
+      signal_readings:    {},
+      signal_history:     [],
     };
   }
 
@@ -337,6 +351,10 @@ export class CookingStateEngine {
         last_said:    last_alert,
         // FIX-6: dish-specific sensory targets so AI answers reference this dish
         ...(s.sensory_targets ? { sensory_targets: s.sensory_targets } : {}),
+        // INTENSITY-1: signal readings for visual/tactile question context
+        ...(Object.keys(s.signal_readings).length > 0 ? { signal_readings: s.signal_readings } : {}),
+        // SIGNAL-HISTORY-1: temporal trajectory for richer reasoning
+        ...(s.signal_history.length > 0 ? { signal_history: s.signal_history } : {}),
         // Equipment: adjusts AI timing and technique answers per cookware
         ...(s.equipment.length > 0 ? { equipment: s.equipment.join(', ') } : {}),
         transcript,
@@ -376,6 +394,10 @@ export class CookingStateEngine {
         user_momentum:    s.user_momentum,
         last_said:        last_alert,
         interventions:    s.step_interventions,
+        // INTENSITY-1: signal readings give GPT degree + trend, not just presence
+        ...(Object.keys(s.signal_readings).length > 0 ? { signal_readings: s.signal_readings } : {}),
+        // SIGNAL-HISTORY-1: last ~60s of detector snapshots for trajectory reasoning
+        ...(s.signal_history.length > 0 ? { signal_history: s.signal_history } : {}),
         // Equipment: critical for heat correction — cast iron holds heat much
         // longer than nonstick; induction responds instantly vs gas flame.
         ...(s.equipment.length > 0 ? { equipment: s.equipment.join(', ') } : {}),
@@ -424,6 +446,10 @@ export class CookingStateEngine {
       risk_trend:     s.inferred.risk_trend,
       // FIX-6: dish-specific sensory targets so AI answers reference this dish
       ...(s.sensory_targets ? { sensory_targets: s.sensory_targets } : {}),
+      // INTENSITY-1: signal readings give GPT degree + trend context
+      ...(Object.keys(s.signal_readings).length > 0 ? { signal_readings: s.signal_readings } : {}),
+      // SIGNAL-HISTORY-1: temporal trajectory so GPT knows where signals came from
+      ...(s.signal_history.length > 0 ? { signal_history: s.signal_history } : {}),
       // Equipment: adjusts observations and timing for actual cookware in use
       ...(s.equipment.length > 0 ? { equipment: s.equipment.join(', ') } : {}),
     };
@@ -616,6 +642,17 @@ export class CookingStateEngine {
   setUserMomentum(active: boolean): void {
     if (!this.s) return;
     this.s.user_momentum = active;
+  }
+
+  // INTENSITY-1: called by TriggerEngine on every CookingStateFusionEngine tick.
+  // Stores the latest per-detector intensity + trend readings so buildLLMState
+  // can include them in the prompt without an extra API call.
+  updateSignalReadings(readings: Record<string, SignalReading>): void {
+    if (!this.s) return;
+    this.s.signal_readings = readings;
+    // SIGNAL-HISTORY-1: pull the latest snapshot buffer from the fusion engine
+    // so buildLLMState can include temporal trajectory in the prompt.
+    this.s.signal_history = CookingStateFusionEngine.getInstance().getSignalHistory();
   }
 
   onCameraStable(stable: boolean): void {
