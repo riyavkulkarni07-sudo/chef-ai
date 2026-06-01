@@ -323,14 +323,15 @@ export default function DishIngredientsScreen() {
   const dish = selectedVariant ? getDishById(selectedVariant.dishId) : undefined;
 
   // Start equipment defaults from dish properties
-  const [equipment, setEquipment] = useState<Set<string>>(() => getEquipmentDefaults(dish));
+  // Named localEquipment to avoid clash with setEquipment from useSessionStore
+  const [equipment, setLocalEquipment] = useState<Set<string>>(() => getEquipmentDefaults(dish));
 
   // All ingredients start as 'have' — user marks what they're missing
   const [ingredients, setIngredients] = useState<IngredientRow[]>([]);
 
   // Reset equipment defaults when dish changes (user navigated to different dish)
   useEffect(() => {
-    setEquipment(getEquipmentDefaults(dish));
+    setLocalEquipment(getEquipmentDefaults(dish));
   }, [dish?.id]);
 
   // Keep ingredients in sync with prefetched data
@@ -677,7 +678,7 @@ export default function DishIngredientsScreen() {
                   key={item}
                   style={[styles.equipChip, equipment.has(item) && styles.equipChipOn]}
                   onPress={() => {
-                    setEquipment(prev => {
+                    setLocalEquipment(prev => {
                       const next = new Set(prev);
                       next.has(item) ? next.delete(item) : next.add(item);
                       return next;

@@ -2,7 +2,7 @@
 // Home screen — matches the video design exactly.
 // Design tokens: #0E0F12 bg, #FF8A3D orange, #F5F1EA text, glass cards
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   View, Text, StyleSheet, ScrollView, TouchableOpacity,
   TextInput, Animated, Pressable, StatusBar,
@@ -57,11 +57,17 @@ function shapeDish(dish: Dish) {
   const cat      = dish.category[0] ?? 'indian';
   const timeNum  = variant?.time ?? 30;
   const cal      = CAL_MAP[cat] ?? 400;
+  // Fastest variant — used by the "Quick Meals" filter so a dish with a 30-min
+  // quick variant isn't hidden just because variants[0] is the slow version.
+  const minTime  = dish.variants.length
+    ? Math.min(...dish.variants.map(v => v.time ?? timeNum))
+    : timeNum;
   return {
     id:      dish.id,
     dishId:  dish.id,
     label:   dish.name,
     time:    `${timeNum} min`,
+    minTime,
     cal:     `${cal} cal`,
     cuisine: CAT_LABEL[cat] ?? cat,
     color:   CAT_COLOR[cat] ?? '#1a1a1a',
@@ -69,6 +75,8 @@ function shapeDish(dish: Dish) {
     _dish:   dish,
   };
 }
+
+type ShapedDish = ReturnType<typeof shapeDish>;
 
 // ── Seeded shuffle — deterministic per day, changes every day ─────────────────
 function seededShuffle<T>(arr: T[], seed: number): T[] {
@@ -82,11 +90,62 @@ function seededShuffle<T>(arr: T[], seed: number): T[] {
   return result;
 }
 
-// ── Build today's featured list (8 dishes, changes daily) ─────────────────────
+// ── Today's daily-shuffled catalog (deterministic per day) ────────────────────
+// Shaped once at module load. Personalisation (dietary + cuisine) and the 8-item
+// slice happen per-user inside the component so they can react to the profile.
 const TODAY_SEED = Math.floor(Date.now() / 86_400_000);
-const FEATURED = seededShuffle(ALL_DISHES, TODAY_SEED)
-  .slice(0, 8)
-  .map(shapeDish);
+const DAILY_SHUFFLED: ShapedDish[] = seededShuffle(ALL_DISHES, TODAY_SEED).map(shapeDish);
+
+// ── Personalisation ───────────────────────────────────────────────────────────
+const PROTEIN_KEYWORDS = [
+  'chicken', 'turkey', 'duck', 'lamb', 'mutton', 'beef', 'steak', 'pork',
+  'fish', 'salmon', 'tuna', 'prawn', 'shrimp', 'paneer', 'tofu', 'egg',
+  'lentil', 'dal', 'chickpea', 'bean', 'tempeh',
+];
+
+function dishHasProtein(d: ShapedDish): boolean {
+  const hay = [d.label, ...(d._dish.tags ?? [])].join(' ').toLowerCase();
+  return PROTEIN_KEYWORDS.some(k => hay.includes(k));
+}
+
+function wantsVegetarian(dietaryNeeds: string | undefined): boolean {
+  if (!dietaryNeeds) return false;
+  return /\b(vegetarian|vegan)\b/i.test(dietaryNeeds);
+}
+
+// Filter + reorder the daily list for this user's profile, then take 8.
+function personaliseFeatured(
+  list: ShapedDish[],
+  dietaryNeeds: string | undefined,
+  cuisinePrefs: string[] | undefined,
+): ShapedDish[] {
+  let pool = list;
+
+  // Hide non-vegetarian dishes from vegetarian/vegan users.
+  const isVeg = wantsVegetarian(dietaryNeeds);
+  if (isVeg) {
+    pool = pool.filter(d => d._dish.is_vegetarian === true);
+  }
+
+  let result = pool;
+
+  // Bias preferred cuisines to the front (stable — keeps daily-shuffle order within each group).
+  if (cuisinePrefs && cuisinePrefs.length > 0) {
+    const prefs = cuisinePrefs.map(c => c.toLowerCase());
+    const preferred = result.filter(d => d._dish.category.some(c => prefs.includes(c.toLowerCase())));
+    const rest      = result.filter(d => !d._dish.category.some(c => prefs.includes(c.toLowerCase())));
+    result = [...preferred, ...rest];
+  }
+
+  // Fallback: if filtering left too few, top up from the dietary-safe pool
+  // (not the raw list, which would re-introduce non-vegetarian dishes).
+  if (result.length < 8) {
+    const extra = pool.filter(d => !result.includes(d));
+    result = [...result, ...extra];
+  }
+
+  return result.slice(0, 8);
+}
 
 const FILTERS = ['Quick Meals', 'Comfort Food', 'High Protein', 'Crispy Cravings', 'Indian Dhaba', 'Date Night', 'Beginner Friendly'];
 
@@ -129,7 +188,7 @@ function SearchBar({ onPress }: { onPress: () => void }) {
 }
 
 // ── Chef's Choice hero card ───────────────────────────────────────────────────
-function ChefsChoice({ dish, onPress }: { dish: typeof FEATURED[0]; onPress: () => void }) {
+function ChefsChoice({ dish, onPress }: { dish: ShapedDish; onPress: () => void }) {
   const scaleAnim = useRef(new Animated.Value(1)).current;
   const imageUrl  = (dishImages as Record<string, string | null>)[dish.id] ?? null;
 
@@ -181,7 +240,7 @@ function ChefsChoice({ dish, onPress }: { dish: typeof FEATURED[0]; onPress: () 
 }
 
 // ── Recipe card ───────────────────────────────────────────────────────────────
-function RecipeCard({ dish, onPress, index }: { dish: typeof FEATURED[0]; onPress: () => void; index: number }) {
+function RecipeCard({ dish, onPress, index }: { dish: ShapedDish; onPress: () => void; index: number }) {
   const opacity = useRef(new Animated.Value(0)).current;
   const translateY = useRef(new Animated.Value(20)).current;
 
@@ -278,19 +337,27 @@ export default function HomeScreen() {
   const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
   const avatarLetter = email?.charAt(0)?.toUpperCase() ?? 'C';
 
-  const filteredDishes = FEATURED.filter(d => {
+  // Personalised featured list — reacts to the user's dietary + cuisine prefs.
+  const featured = useMemo(
+    () => personaliseFeatured(DAILY_SHUFFLED, profile?.dietary_needs, profile?.cuisine_preferences),
+    [profile?.dietary_needs, profile?.cuisine_preferences],
+  );
+
+  const filteredDishes = featured.filter(d => {
     if (!activeFilter)                        return true;
-    if (activeFilter === 'Quick Meals')       return parseInt(d.time) <= 25;
-    if (activeFilter === 'High Protein')      return parseInt(d.cal) >= 420;
-    if (activeFilter === 'Indian Dhaba')      return d._dish.category.includes('indian');
-    if (activeFilter === 'Beginner Friendly') return parseInt(d.time) <= 30;
-    if (activeFilter === 'Comfort Food')      return ['indian', 'italian', 'american'].some(c => d._dish.category.includes(c));
-    if (activeFilter === 'Crispy Cravings')   return ['japanese', 'korean'].some(c => d._dish.category.includes(c));
-    if (activeFilter === 'Date Night')        return parseInt(d.cal) >= 380;
+    const tags = (d._dish.tags ?? []).map(t => t.toLowerCase());
+    const cats = d._dish.category;
+    if (activeFilter === 'Quick Meals')       return d.minTime <= 25;
+    if (activeFilter === 'High Protein')      return dishHasProtein(d);
+    if (activeFilter === 'Indian Dhaba')      return cats.includes('indian');
+    if (activeFilter === 'Beginner Friendly') return d._dish.variants.some(v => v.difficulty === 'easy');
+    if (activeFilter === 'Comfort Food')      return ['indian', 'italian', 'american'].some(c => cats.includes(c)) || ['creamy', 'cheese', 'comfort'].some(t => tags.includes(t));
+    if (activeFilter === 'Crispy Cravings')   return ['fried', 'crispy', 'tempura', 'dim-sum'].some(t => tags.includes(t));
+    if (activeFilter === 'Date Night')        return d._dish.sub_category === 'fine_dining' || ['celebration', 'creamy'].some(t => tags.includes(t)) || ['french', 'italian', 'japanese'].some(c => cats.includes(c));
     return true;
   });
 
-  const handleDishPress = useCallback((dish: typeof FEATURED[0]) => {
+  const handleDishPress = useCallback((dish: ShapedDish) => {
     router.push({ pathname: '/(app)/dish-variants', params: { dish_id: dish.dishId } });
   }, [router]);
 
@@ -313,16 +380,12 @@ export default function HomeScreen() {
               })()}.</Text>
             <Text style={styles.greetingSub}>Ready to cook something amazing?</Text>
           </View>
-          <TouchableOpacity
-            style={styles.avatarWrap}
-            onPress={() => router.push('/(app)/profile')}
-            activeOpacity={0.8}
-          >
+          <View style={styles.avatarWrap}>
             <View style={styles.avatarGlow} />
             <View style={styles.avatar}>
               <Text style={styles.avatarText}>{avatarLetter}</Text>
             </View>
-          </TouchableOpacity>
+          </View>
         </View>
 
         {/* ── Search ── */}
@@ -333,8 +396,9 @@ export default function HomeScreen() {
 
         {/* ── Chef's Choice ── */}
         {(() => {
-            const dayIndex = Math.floor(Date.now() / 86_400_000) % FEATURED.length;
-            const todaysDish = FEATURED[dayIndex];
+            if (featured.length === 0) return null;
+            const dayIndex = Math.floor(Date.now() / 86_400_000) % featured.length;
+            const todaysDish = featured[dayIndex];
             return <ChefsChoice dish={todaysDish} onPress={() => handleDishPress(todaysDish)} />;
           })()}
 

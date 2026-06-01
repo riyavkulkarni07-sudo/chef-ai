@@ -37,11 +37,6 @@ export interface TriggerPayload {
   message_hint?:     string | null;
   // ARCH-Q: response tier for cooking-session to decide voice vs UI-only
   response_tier?:    'voice' | 'subtitle' | 'silent';
-  // TACTILE-1: true when the user is describing how something feels/looks in
-  // terms of consistency or texture. Camera cannot assess these — no frame is
-  // attached, but the AI prompt is enriched with time-in-step context so it
-  // can give time-aware advice ("still early, keep kneading" vs "add flour now").
-  is_tactile_question?: boolean;
 }
 
 export type OnTrigger = (payload: TriggerPayload) => Promise<void>;
@@ -60,10 +55,15 @@ const PHASE_TRIGGER: Record<string, string> = {
 // ARCH-Q: all values tightened for more responsive real-time feel.
 
 const COOLDOWNS: Record<string, number> = {
-  oil_shimmer:            999_999,
-  motion:                   3_000,  // was 12s
-  edge_texture_change:    999_999,
-  bubbling:               999_999,
+  // These three were 999_999ms (~16.7 min), which muted the heating/searing/
+  // simmering phase triggers for an entire session — so no frame ever reached
+  // the model during those phases and cookware/pan detection never ran. The
+  // underlying detectors are one-shot per phase (with their own 60s decay), so
+  // a normal ~10s cooldown is enough to avoid spam while letting them fire.
+  oil_shimmer:             10_000,
+  motion:                   3_000,
+  edge_texture_change:     10_000,
+  bubbling:                10_000,
   visual_recovery:          4_000,
   colour_change:           15_000,  // HueShiftDetector: browning — 15s cooldown, fires ~once per browning event
   voice:                    3_000,
@@ -369,46 +369,13 @@ export class TriggerEngine {
 
   // ── Voice ──────────────────────────────────────────────────────────────────
 
-  // FIX-5: Only attach a camera frame when the transcript is actually about
-  // something visual. Non-visual questions ("how much salt?", "how long left?")
-  // don't benefit from a 160×120 frame and burn 800-1200 vision tokens for nothing.
-  private static isVisualQuestion(transcript: string): boolean {
-    return /\b(burnt|burned|burning|look|looks|colour|color|done|ready|brown|dark|light|flip|char|crispy|golden|raw|pink|black|smoking|bubbling|sizzl|foam|crust|texture|right|supposed to look|see|check|show)\b/i
-      .test(transcript);
-  }
-
-  // TACTILE-1: detects texture, consistency, and feel questions.
-  // These are camera-blind — attaching a frame would waste vision tokens on
-  // something the camera cannot assess (stickiness, elasticity, thickness).
-  // Instead we flag the payload so the AI prompt is enriched with
-  // cooking_state.time_in_step_s for time-aware advice
-  // ("still early, keep kneading" vs "add flour now").
-  static isTactileQuestion(transcript: string): boolean {
-    return /\b(sticky|stiff|soft|hard|tough|chewy|gummy|wet|dry|dense|lumpy|grainy|runny|thick|thin|smooth|rough|elastic|springy|crumbly|feel|feels|feeling|consistency|supposed to feel|too wet|too dry|right consistency|right texture|too soft|too hard|too thick|too thin|too runny|too dense|too sticky|not coming together|not smooth|not elastic)\b/i
-      .test(transcript);
-  }
-
   async enqueueVoice(transcript: string, priority: 'emergency' | 'user' = 'user'): Promise<void> {
-    // FIX-5: only capture frame for visual questions — saves 800-1200 tokens on
-    // non-visual questions like "how long left?" or "how much salt do I add?"
-    const needsFrame = priority === 'emergency' || TriggerEngine.isVisualQuestion(transcript);
-    // TACTILE-1: texture/consistency/feel questions get no frame (camera is useless
-    // for stickiness, elasticity, thickness) but are flagged so the AI prompt gets
-    // enriched with time-in-step context for a time-aware answer.
-    const isTactile = !needsFrame && TriggerEngine.isTactileQuestion(transcript);
-    const frame = needsFrame ? await FrameAnalyser.getInstance().captureFrame() : null;
-    if (!needsFrame) {
-      console.log('[TriggerEngine] skipping frame (non-visual voice Q):', transcript.slice(0, 40));
-    }
-    if (isTactile) {
-      console.log('[TriggerEngine] tactile question detected — enriching prompt with step timing:', transcript.slice(0, 40));
-    }
+    const frame = await FrameAnalyser.getInstance().captureFrame();
     this.enqueueExempt({
       type: 'voice',
       priority,
       frame,
       transcript,
-      is_tactile_question: isTactile || undefined,
       response_tier: 'voice',
       enqueued_at: Date.now(),
     });

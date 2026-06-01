@@ -1,0 +1,12 @@
+{
+  "expo": {
+    "extra": {
+      "eas": {
+        "projectId": "1accf450-1dc3-4e17-8ef8-a4526f199d28"
+      }
+    },
+    "android": {
+      "package": "com.chefai.app"
+    }
+  }
+}

@@ -97,9 +97,13 @@ serve(async (req) => {
     // We detect platform from the request body (client sends it) or default to m4a.
     // Android produces audio that Whisper handles well regardless of MIME type,
     // but m4a is safe for both platforms.
-    const isAndroid   = platform === 'android';
-    const mimeType    = isAndroid ? 'audio/mpeg' : 'audio/m4a';
-    const filename    = isAndroid ? 'audio.mp3'  : 'audio.m4a';
+    // expo-av's RecordingOptionsPresets.HIGH_QUALITY records AAC in an MPEG-4
+    // (.m4a) container on BOTH iOS and Android. Labelling Android audio as
+    // audio/mpeg + audio.mp3 made Whisper misidentify the codec and return
+    // empty/garbage transcripts. Send m4a for both — Whisper handles it on
+    // either platform.
+    const mimeType    = 'audio/m4a';
+    const filename    = 'audio.m4a';
 
     const audioBlob = new Blob([bytes], { type: mimeType });
 

@@ -34,9 +34,9 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, Animated,
-  AppState, AppStateStatus, Alert, Platform, ScrollView, StatusBar, Vibration,
+  AppState, AppStateStatus, Alert, Platform, ScrollView, StatusBar,
 } from 'react-native';
-import { useRouter, useLocalSearchParams } from 'expo-router';
+import { useRouter } from 'expo-router';
 import { Camera, useCameraDevice } from 'react-native-vision-camera';
 import { Audio } from 'expo-av';
 import { supabase } from '../../src/services/supabase';
@@ -53,6 +53,8 @@ import { ReflexEngine } from '../../src/engine/ReflexEngine';
 import { CookingStateEngine } from '../../src/engine/CookingStateEngine';
 import { ResponsePolicyEngine } from '../../src/engine/ResponsePolicyEngine';
 import { isSafetySensitive } from '../../src/utils/safetyFilter';
+import { getDishById, inferCookware } from '../../src/data/dishCatalog';
+import { wakeWordEngine } from '../../src/engine/WakeWordEngine';
 import { logEvent } from '../../src/services/analytics';
 import StandbyOverlay from '../../src/components/StandbyOverlay';
 import MicIndicator from '../../src/components/MicIndicator';
@@ -68,15 +70,6 @@ const ORANGE_BG  = 'rgba(255,138,61,0.15)';
 const ORANGE_BD  = 'rgba(255,138,61,0.3)';
 const TEXT       = '#F5F1EA';
 const TEXT_DIM   = 'rgba(255,255,255,0.5)';
-
-// Phrases that must never reach TTS mid-stream — mirrors the server-side safetyFilter.
-// Defined at module level so the array isn't recreated on every sentence callback.
-const BANNED_TTS_PHRASES = [
-  'safe to eat', 'fully cooked', 'completely cooked',
-  'thoroughly cooked', 'perfectly cooked', 'done cooking',
-  'is cooked through', 'are cooked through', 'safe for consumption',
-  'ready to eat', 'no longer raw', 'guaranteed done',
-];
 const DIM3       = 'rgba(255,255,255,0.3)';
 const GLASS      = 'rgba(14,15,18,0.78)';
 const GLASS_BD   = 'rgba(255,255,255,0.08)';
@@ -288,10 +281,6 @@ function ChatBubble({ msg }: { msg: ChatMsg }) {
 // ── Main screen ───────────────────────────────────────────────────────────────
 export default function CookingSessionScreen() {
   const router  = useRouter();
-  const params  = useLocalSearchParams<{ pan_confirmed?: string }>();
-  // pan_confirmed=1 means camera-setup already verified a pan is in frame.
-  // We use a ref so the value is stable and readable inside callbacks.
-  const panConfirmedRef = useRef(params.pan_confirmed === '1');
   const device  = useCameraDevice('back');
   const { profile } = useUserStore();
 
@@ -302,9 +291,6 @@ export default function CookingSessionScreen() {
   const [audioLevel,            setAudioLevel]            = useState(0);
   const [isEmergency,           setIsEmergency]           = useState(false);
   const [emergencyText,         setEmergencyText]         = useState('');
-  // BUG-124 FIX: track TTS completion so EmergencyOverlay only enables dismiss
-  // after the emergency message has fully played, not on a hardcoded 5s timer.
-  const [emergencySpeechDone,   setEmergencySpeechDone]   = useState(false);
   const [sessionStarted,        setSessionStarted]        = useState(false);
   const [isAlertPulse,          setIsAlertPulse]          = useState(false);
   const [isVisualRecovery,      setIsVisualRecovery]      = useState(false);
@@ -342,7 +328,6 @@ export default function CookingSessionScreen() {
   const appStateRef              = useRef<AppStateStatus>(AppState.currentState);
   const cameraRef                = useRef<Camera>(null);
   const sessionReadyRef          = useRef(false);
-  const chimeRef = useRef<Audio.Sound | null>(null);
   const aiInFlightRef            = useRef(false);
   const sessionTimerRegistryRef  = useRef<ReturnType<typeof setTimeout>[]>([]);
   const clockRef                 = useRef<ReturnType<typeof setInterval>|null>(null);
@@ -394,8 +379,9 @@ export default function CookingSessionScreen() {
     const currentProfile   = useUserStore.getState().profile;
     const talkativeness    = currentProfile?.talkativeness    ?? 'balanced';
     const alertSensitivity = currentProfile?.alert_sensitivity ?? 'normal';
+    const skillLevel       = currentProfile?.skill_level       ?? 'intermediate';
     const policy = ResponsePolicyEngine.decide(
-      liveState, triggerType, extras.transcript ?? null, talkativeness, alertSensitivity
+      liveState, triggerType, extras.transcript ?? null, talkativeness, alertSensitivity, skillLevel
     );
     const responseMode  = (extras.response_mode ?? policy.mode) as any;
     const cooking_state = CookingStateEngine.getInstance().buildLLMState(
@@ -410,23 +396,21 @@ export default function CookingSessionScreen() {
       session_history:    getSessionHistory(),
       response_mode:      responseMode,
       prompt_override:    extras.prompt_override    ?? policy.prompt_override,
-      // ARCH-M: pass common_corrections so the edge function can inject past
-      // user corrections into the prompt — closes the personalisation loop.
-      common_corrections: currentProfile?.common_corrections ?? null,
       dish_id:            variant?.dishId           ?? null,
       variant_id:         variant?.variantId        ?? null,
       recipe_name:        variant?.label            ?? state.customRecipe?.title ?? null,
       skill_level:        currentProfile?.skill_level      ?? 'intermediate',
       dietary_preference: currentProfile?.dietary_needs    ?? 'any',
       talkativeness,
+      // #3: tell the AI what cookware this dish is likely cooked in, so it can
+      // report the cookware it actually sees instead of defaulting to "pan".
+      expected_cookware:  variant ? inferCookware(getDishById(variant.dishId)) : null,
       servings:           state.servings            ?? 1,
       stream:             extras.stream             ?? false,
       urgency:            extras.urgency            ?? null,
       cooking_phase:      extras.cooking_phase      ?? null,
       risk_level:         extras.risk_level         ?? null,
       message_hint:       extras.message_hint       ?? null,
-      // TACTILE-1: pass through to edge function when set
-      ...(extras.is_tactile_question ? { is_tactile_question: true } : {}),
     };
   }, [getSessionHistory]);
 
@@ -440,11 +424,6 @@ export default function CookingSessionScreen() {
     sessionTimerRegistryRef.current.forEach(clearTimeout);
     sessionTimerRegistryRef.current = [];
     aiInFlightRef.current = false;
-    // Unload chime sound to release audio resources
-    if (chimeRef.current) {
-      chimeRef.current.unloadAsync().catch(() => {});
-      chimeRef.current = null;
-    }
     TriggerEngine.getInstance().reset();
     ReflexEngine.getInstance().reset();
     TriggerEngine.getInstance().clearRechecks?.();
@@ -452,6 +431,7 @@ export default function CookingSessionScreen() {
     FrameAnalyser.getInstance().stop();
     PresenceDetector.getInstance().reset(); // FIX-C2: reset() not stop()
     voiceEngineRef.current.stop();
+    wakeWordEngine.stop().catch(() => {});
     ttsServiceRef.current.clearCache();
     useSessionStore.getState().endSession();
     CookingStateEngine.getInstance().reset();
@@ -465,26 +445,13 @@ export default function CookingSessionScreen() {
     const uid = useUserStore.getState().userId;
     if (uid && variant) {
       supabase.from('cooking_history').insert({
-        user_id: uid, dish_id: variant.dishId, variant_id: variant.variantId,
-        dish_name: variant.label, variant_name: variant.region, session_id: sessionIdRef.current,
+        user_id: uid, session_id: sessionIdRef.current,
+        dish_name: variant.label, variant_label: variant.region,
+        steps_completed: stepsCompletedRef.current,
+        total_steps: steps.length,
+        completed: true,
+        ended_at: new Date().toISOString(),
       }).catch(() => {});
-    }
-    // Increment sessions_completed so the profile screen shows accurate stats.
-    // Fire-and-forget — non-critical, session is already complete.
-    if (uid) {
-      supabase.rpc('increment_sessions_completed', { p_user_id: uid })
-        .then(({ error }) => {
-          if (error) console.warn('[session] sessions_completed increment failed:', error.message);
-          else {
-            // Update local profile store so the count is live without a re-fetch
-            const currentProfile = useUserStore.getState().profile;
-            if (currentProfile) {
-              useUserStore.getState().updateProfile({
-                sessions_completed: (currentProfile.sessions_completed ?? 0) + 1,
-              });
-            }
-          }
-        });
     }
     logEvent('session_complete', {
       session_id: sessionIdRef.current, dish: variant?.label ?? 'custom',
@@ -540,10 +507,8 @@ export default function CookingSessionScreen() {
       const msg = hasMsg ? (response.response as string) : 'Turn the heat down right now.';
       setIsEmergency(true);
       setEmergencyText(msg);
-      // BUG-124 FIX: reset speech-done flag so the new emergency requires
-      // TTS to finish before the dismiss button appears.
-      setEmergencySpeechDone(false);
       addChatMsg({ role: 'ai', text: msg });
+      // FIX-M2: emergency always shows sheet
       setAiSheetMessage(msg);
       ttsServiceRef.current.speakEmergency(msg);
       TriggerEngine.getInstance().notifySpoken();
@@ -579,7 +544,7 @@ export default function CookingSessionScreen() {
         response.recipe_steps = [
           { id: 'step_1', text: `Prepare your ingredients and equipment for ${recipeName}.`,           duration_seconds: 120, is_high_risk: false, warning_text: null, has_ingredient_entry: true,  next_ingredient: null, visual_cue: null },
           { id: 'step_2', text: 'Heat your pan over medium heat until ready.',                         duration_seconds: 180, is_high_risk: true,  warning_text: 'Watch heat carefully.',  has_ingredient_entry: false, next_ingredient: null, visual_cue: 'Pan should shimmer when hot' },
-          { id: 'step_3', text: 'Cook the main ingredients, following Solis\'s real-time guidance.',  duration_seconds: 300, is_high_risk: false, warning_text: null, has_ingredient_entry: true,  next_ingredient: null, visual_cue: null },
+          { id: 'step_3', text: 'Cook the main ingredients, following ChefAI\'s real-time guidance.',  duration_seconds: 300, is_high_risk: false, warning_text: null, has_ingredient_entry: true,  next_ingredient: null, visual_cue: null },
           { id: 'step_4', text: 'Add any sauces or finishing ingredients.',                            duration_seconds: 180, is_high_risk: false, warning_text: null, has_ingredient_entry: true,  next_ingredient: null, visual_cue: null },
           { id: 'step_5', text: 'Taste, adjust seasoning, plate and serve.',                           duration_seconds: 120, is_high_risk: false, warning_text: null, has_ingredient_entry: false, next_ingredient: null, visual_cue: null },
         ] as RecipeStep[];
@@ -606,15 +571,7 @@ export default function CookingSessionScreen() {
         skill_level:        initProfile?.skill_level ?? 'intermediate',
         first_step:         firstStep,
         session_started_at: sessionStartTimeRef.current,
-        // Pass equipment so every live AI call knows what cookware is in use.
-        // The store was populated in dish-ingredients before navigating here.
-        equipment:          useSessionStore.getState().equipment,
       });
-
-      // FIX-6: wire dish-specific sensory targets generated by session_start
-      if (typeof response.sensory_targets === 'string' && response.sensory_targets.length > 0) {
-        CookingStateEngine.getInstance().setSensoryTargets(response.sensory_targets);
-      }
 
       if (hasMsg) ttsServiceRef.current.speak(response.response as string);
       timerEngineRef.current.startStep(firstStep, (t: string) => ttsServiceRef.current.speak(t));
@@ -627,9 +584,6 @@ export default function CookingSessionScreen() {
         const msg = response.response as string;
         addChatMsg({ role: 'ai', text: msg });
         setAiSheetMessage(msg);   // FIX-M2: alerts always show sheet
-        // FIX-STREAM: speakImmediate interrupts queued speech (same as speakEmergency).
-        // When alreadyStreamed, the onSentence version queued via speak() gets
-        // cancelled and speakImmediate replays with alert priority. No audible duplicate.
         ttsServiceRef.current.speakImmediate(msg);
         TriggerEngine.getInstance().notifyAlertSpoken();
         setAlertMessage({ text: msg, level: isAlert ? 'alert' : 'warn' });
@@ -647,22 +601,6 @@ export default function CookingSessionScreen() {
         setAiSheetMessage(msg);
       }
       // BUG-1/2: only speak if tier is 'voice' — subtitle tier shows in chat but no TTS
-      // FIX-8: chime + haptic when a subtitle observation fires.
-      // The chime is the primary signal — a soft two-tone ding that makes the
-      // user glance at the screen without interrupting them verbally.
-      // Vibration is kept as a fallback for silent mode edge cases where
-      // playsInSilentModeIOS might not be active yet (e.g. very start of session).
-      // The chime plays at 50% volume so it doesn't compete with TTS or music.
-      if (responseTier === 'subtitle' && hasMsg) {
-        Vibration.vibrate(80);
-        if (chimeRef.current) {
-          // Rewind to start before playing so rapid subtitle observations
-          // don't get cut off if the previous chime hasn't fully finished.
-          chimeRef.current.setPositionAsync(0).then(() =>
-            chimeRef.current?.playAsync()
-          ).catch(() => {});
-        }
-      }
       // STREAM-1: skip if already spoken sentence-by-sentence via streaming callback
       if (responseTier !== 'subtitle' && !alreadyStreamed) {
         ttsServiceRef.current.speak(msg);
@@ -767,7 +705,7 @@ export default function CookingSessionScreen() {
     setElapsedSeconds(0);
     setChatHistory([]);
 
-    const loadMsgs = ['Starting session…', 'Warming up Solis…', 'Preparing your recipe…', 'Almost ready…'];
+    const loadMsgs = ['Starting session…', 'Warming up ChefAI…', 'Preparing your recipe…', 'Almost ready…'];
     let mi = 0;
     loadingMsgTimerRef.current = setInterval(() => {
       mi = Math.min(mi + 1, loadMsgs.length - 1);
@@ -787,7 +725,7 @@ export default function CookingSessionScreen() {
       if (!sessionReadyRef.current) {
         await supabase.rpc('rollback_session', { p_user_id: storedUserId });
         useSessionStore.getState().decrementSessionsUsed(); // FIX-H1
-        Alert.alert('Taking longer than usual', 'Solis is warming up. Try again.',
+        Alert.alert('Taking longer than usual', 'ChefAI is warming up. Try again.',
           [{ text: 'OK', onPress: () => router.canGoBack() ? router.back() : router.replace('/(app)/' as any) }]);
       }
     }, 70000);
@@ -808,12 +746,6 @@ export default function CookingSessionScreen() {
         if (!isSpeaking && prev === 'speaking')  return 'idle';
         return prev;
       });
-      // BUG-124 FIX: when TTS finishes (isSpeaking → false), mark emergency
-      // speech as done so the dismiss button can appear on EmergencyOverlay.
-      // This replaces the hardcoded 5s timer with actual TTS completion.
-      if (!isSpeaking) {
-        setEmergencySpeechDone(true);
-      }
     });
 
     // BUG-216: guard against null CookingStateEngine in trigger callback
@@ -830,19 +762,18 @@ export default function CookingSessionScreen() {
       const currentProfile   = useUserStore.getState().profile;
       const talkativeness    = currentProfile?.talkativeness    ?? 'balanced';
       const alertSensitivity = currentProfile?.alert_sensitivity ?? 'normal';
+      const skillLevel       = currentProfile?.skill_level       ?? 'intermediate';
       const policy = ResponsePolicyEngine.decide(
-        liveState, event.type, (event as any).transcript ?? null, talkativeness, alertSensitivity
+        liveState, event.type, (event as any).transcript ?? null, talkativeness, alertSensitivity, skillLevel
       );
       if (!policy.should_call_ai) { TriggerEngine.getInstance().onResponseReceived(); return; }
       const payload = buildPayload(event.type, {
-        frame_base64:        event.frame                    ?? null,
-        transcript:          event.transcript               ?? null,
-        urgency:             event.urgency                  ?? null,
-        cooking_phase:       (event as any).cooking_phase  ?? null,
-        risk_level:          (event as any).risk_level     ?? null,
-        message_hint:        (event as any).message_hint   ?? null,
-        // TACTILE-1: forward flag so buildPayload passes it to the edge function
-        is_tactile_question: (event as any).is_tactile_question ?? undefined,
+        frame_base64:  event.frame       ?? null,
+        transcript:    event.transcript  ?? null,
+        urgency:       event.urgency     ?? null,
+        cooking_phase: (event as any).cooking_phase ?? null,
+        risk_level:    (event as any).risk_level    ?? null,
+        message_hint:  (event as any).message_hint  ?? null,
       });
       aiInFlightRef.current = true;
       // BUG-7: capture risk level before the call so we can compare after
@@ -863,25 +794,16 @@ export default function CookingSessionScreen() {
             payload,
             sessionTokenRef.current,
             (sentence: string) => {
-              // FIX-3: lightweight safety check before handing to TTS.
-              // safetyFilter runs server-side before the __meta event, but
-              // mid-stream sentences fire before that completes. Catch the
-              // most safety-critical phrases here so they're never spoken.
-              const lower = sentence.toLowerCase();
-              if (BANNED_TTS_PHRASES.some(b => lower.includes(b))) return;
-              // Skip JSON fragments or noise
+              // Fire TTS on each sentence as it arrives from the stream
+              // Skip if this is a JSON fragment (starts with { or ")
               if (sentence.startsWith('{') || sentence.startsWith('"')) return;
               if (sentence.length < 4) return;
               if (!firstSentenceFired) {
                 firstSentenceFired = true;
-                // FIX-3: notify silence cooldown reset only on the FIRST sentence.
-                // notifySpoken on every sentence would push the cooldown window
-                // forward mid-stream, potentially suppressing the next camera
-                // observation while TTS is still playing sentence 2 or 3.
-                TriggerEngine.getInstance().notifySpoken();
                 console.log('[session] streaming TTS first sentence:', sentence.slice(0, 40));
               }
               ttsServiceRef.current.speak(sentence);
+              TriggerEngine.getInstance().notifySpoken();
             }
           );
         } else {
@@ -939,25 +861,22 @@ export default function CookingSessionScreen() {
 
     if (micStatus === 'granted') {
       voiceEngineRef.current.init(ttsServiceRef.current, null, sessionTokenRef.current);
-      voiceEngineRef.current.setMicHandler((active) =>
-        setVoiceState(prev => active ? 'listening' : (prev === 'listening' ? 'idle' : prev))
-      );
+      voiceEngineRef.current.setMicHandler((active) => {
+        setVoiceState(prev => active ? 'listening' : (prev === 'listening' ? 'idle' : prev));
+        // VoiceEngine released the mic — resume wake word detection.
+        if (!active) wakeWordEngine.resume();
+      });
       voiceEngineRef.current.setAudioLevelHandler(setAudioLevel);
       await voiceEngineRef.current.start();
-    }
 
-    // Load subtitle chime sound — fire-and-forget, non-blocking.
-    // The audio session is already configured at this point (playsInSilentModeIOS: true)
-    // so the chime plays even on silent mode. Load once, reuse for every subtitle.
-    Audio.Sound.createAsync(
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../assets/sounds/subtitle-chime.wav'),
-      { volume: 0.5, shouldPlay: false },
-    ).then(({ sound }) => {
-      chimeRef.current = sound;
-    }).catch(err => {
-      console.warn('[session] chime load failed:', err);
-    });
+      // Start on-device "Hey Chef" detection. Non-fatal if models aren't in
+      // assets/models/ yet — mic button keeps working regardless.
+      wakeWordEngine.start(() => {
+        voiceEngineRef.current?.startListening();
+      }).catch(err => {
+        console.warn('[cooking-session] wake word engine failed to start:', err);
+      });
+    }
 
     const customRecipe    = useSessionStore.getState().customRecipe;
     const selectedVariant = useSessionStore.getState().selectedVariant;
@@ -976,7 +895,7 @@ export default function CookingSessionScreen() {
     if (cacheKey) {
       try {
         const { data: cached, error: cacheError } = await supabase.from('recipes')
-          .select('steps, sensory_targets').eq('title', cacheKey).maybeSingle();
+          .select('steps').eq('title', cacheKey).maybeSingle();
         // If table doesn't exist or any DB error, skip cache silently
         if (!cacheError && cached?.steps && Array.isArray(cached.steps) && cached.steps.length > 0) {
           if (rollbackTimerRef.current)   { clearTimeout(rollbackTimerRef.current);    rollbackTimerRef.current = null; }
@@ -986,10 +905,6 @@ export default function CookingSessionScreen() {
             recipe_steps: cached.steps, urgency_level: 'none', emergency: false,
             proceed_to_next: false, needs_confirmation: false, recheck_in_seconds: null,
             pan_detected: null, ingredient_quality_note: null, visibility_confidence: null,
-            // FIX-2: include sensory_targets from cache so setSensoryTargets() fires
-            // in the session_start branch of handleChefResponse. Old cache rows without
-            // this field will have null here — the existing guard handles it gracefully.
-            sensory_targets: cached.sensory_targets ?? null,
           }, 'session_start');
           return;
         }
@@ -1010,7 +925,7 @@ export default function CookingSessionScreen() {
       servings: useSessionStore.getState().servings ?? 1, watching_for_ingredient: null, cooking_state: null,
     };
     if (customRecipe)     sessionPayload.custom_recipe = { title: customRecipe.title, source_url: customRecipe.source_url ?? null, raw_text: customRecipe.raw_text ?? null };
-    else if (selectedVariant) sessionPayload.dish_context = { dish: selectedVariant.label, region: selectedVariant.region, variant: selectedVariant.variantId, tagline: selectedVariant.tagline ?? '' };
+    else if (selectedVariant) sessionPayload.dish_context = { dish: selectedVariant.label, region: selectedVariant.region, variant: selectedVariant.variantId, tagline: selectedVariant.tagline ?? '', cookware: inferCookware(getDishById(selectedVariant.dishId)) };
 
     const response = await callChefAI(sessionPayload, sessionTokenRef.current);
     if (loadingMsgTimerRef.current) { clearInterval(loadingMsgTimerRef.current); loadingMsgTimerRef.current = null; }
@@ -1026,7 +941,7 @@ export default function CookingSessionScreen() {
         setLoadingMessage('Connection failed');
         await supabase.rpc('rollback_session', { p_user_id: storedUserId });
         useSessionStore.getState().decrementSessionsUsed(); // FIX-H1
-        Alert.alert('Could not start session', 'Solis took too long. It should be faster now.',
+        Alert.alert('Could not start session', 'ChefAI took too long. It should be faster now.',
           [{ text: 'OK', onPress: () => router.canGoBack() ? router.back() : router.replace('/(app)/' as any) }]);
         return;
       }
@@ -1042,15 +957,7 @@ export default function CookingSessionScreen() {
       // async IIFE so it resolves properly without blocking the session start.
       (async () => {
         try {
-          await supabase.from('recipes').insert({
-            title:           cacheKey,
-            steps:           response.recipe_steps,
-            // FIX-2: store sensory_targets so returning users get dish-specific
-            // AI context even on cache-hit sessions. Null if not present (safe).
-            sensory_targets: typeof response.sensory_targets === 'string'
-              ? response.sensory_targets
-              : null,
-          });
+          await supabase.from('recipes').insert({ title: cacheKey, steps: response.recipe_steps });
         } catch { /* ignore — cache is best-effort */ }
       })();
     }
@@ -1153,6 +1060,9 @@ export default function CookingSessionScreen() {
   // ── Handlers ──────────────────────────────────────────────────────────────
   const handleMicPress = useCallback(() => {
     TriggerEngine.getInstance().notifyResponseLanded(true);
+    // Pause wake-word detection to avoid two recorders fighting for the mic.
+    // resume() fires automatically when VoiceEngine finishes (setMicHandler).
+    wakeWordEngine.pause();
     voiceEngineRef.current.startListening();
   }, []);
 
@@ -1273,13 +1183,7 @@ export default function CookingSessionScreen() {
       {isVisualRecovery && <View style={styles.recoveryPulse} pointerEvents="none" />}
 
       {/* Overlays */}
-      {isEmergency && (
-        <EmergencyOverlay
-          message={emergencyText}
-          onDismiss={dismissEmergency}
-          speechDone={emergencySpeechDone}
-        />
-      )}
+      {isEmergency && <EmergencyOverlay message={emergencyText} onDismiss={dismissEmergency} />}
       {/* FIX-H2: standbyStartTime from ref, not Date.now() */}
       {isInStandby && (
         <StandbyOverlay

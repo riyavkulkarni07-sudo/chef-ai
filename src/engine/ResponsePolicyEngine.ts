@@ -59,6 +59,17 @@ const SENSITIVITY_COOLDOWN: Record<string, number> = {
   high:   0.5,   // high sensitivity: warn again sooner
 };
 
+// FIX-BEGINNER: skill_level multiplier for silence + guidance cooldowns.
+// Beginners need more frequent proactive guidance — the AI should feel like
+// a driving instructor, not a quiet observer. Without this, a beginner who
+// hasn't explicitly set talkativeness to "chatty" gets 90s of silence between
+// check-ins, which is too long for someone who "doesn't know what to ask."
+const SKILL_LEVEL_COOLDOWN: Record<string, number> = {
+  beginner:     0.5,   // beginners: half the silence gap — guide more often
+  intermediate: 1.0,
+  advanced:     1.3,   // advanced: slightly longer gaps — less hand-holding
+};
+
 export class ResponsePolicyEngine {
 
   static decide(
@@ -68,6 +79,7 @@ export class ResponsePolicyEngine {
     // ARCH-F + ARCH-G: profile preferences passed in
     talkativeness: 'quiet' | 'balanced' | 'chatty' = 'balanced',
     alertSensitivity: 'low' | 'normal' | 'high' = 'normal',
+    skillLevel: string = 'intermediate',
   ): PolicyDecision {
 
     // BUG-83: null state guard expanded.
@@ -98,12 +110,14 @@ One welcoming sentence. Then the structured steps JSON.
 
     // ARCH-G: compute adjusted cooldowns from alert_sensitivity
     const cooldownMultiplier  = SENSITIVITY_COOLDOWN[alertSensitivity] ?? 1.0;
+    const skillMultiplier     = SKILL_LEVEL_COOLDOWN[skillLevel] ?? 1.0;
     const warningCooldownMs   = BASE_WARNING_COOLDOWN_MS  * cooldownMultiplier;
-    const guidanceCooldownMs  = BASE_GUIDANCE_COOLDOWN_MS * cooldownMultiplier;
+    const guidanceCooldownMs  = BASE_GUIDANCE_COOLDOWN_MS * cooldownMultiplier * skillMultiplier;
 
-    // ARCH-F: compute adjusted silence cooldown from talkativeness
+    // ARCH-F + FIX-BEGINNER: silence cooldown adjusted by both talkativeness and skill level.
+    // A beginner with balanced talkativeness gets 90s × 1.0 × 0.5 = 45s silence gap.
     const silenceMultiplier   = TALKATIVENESS_SILENCE[talkativeness] ?? 1.0;
-    const silenceCooldownMs   = BASE_SILENCE_COOLDOWN_MS * silenceMultiplier;
+    const silenceCooldownMs   = BASE_SILENCE_COOLDOWN_MS * silenceMultiplier * skillMultiplier;
 
     // BUG-85: read from the FULL alerts_issued array, not from a sliced copy.
     // recentAlerts was used for both "has there been a recent alert" AND "last alert"

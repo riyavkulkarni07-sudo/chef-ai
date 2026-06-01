@@ -51,7 +51,7 @@ serve(async (req) => {
       { table: 'cooking_history',   column: 'user_id' },
       { table: 'recipes',           column: null },           // shared cache, leave it
       { table: 'subscriptions',     column: 'user_id' },
-      { table: 'user_profiles',     column: 'id' },
+      { table: 'profiles',         column: 'id' },
     ];
 
     for (const step of deletionSteps) {

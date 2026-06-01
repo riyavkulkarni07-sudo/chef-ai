@@ -51,7 +51,7 @@ const PRIVACY_POINTS = [
   {
     icon:  '🔞',
     title: 'Age requirement',
-    body:  'Solis requires you to be 13 or older. No data is collected from children under 13.',
+    body:  'ChefAI requires you to be 13 or older. No data is collected from children under 13.',
   },
 ];
 
@@ -114,7 +114,7 @@ export default function ConsentScreen() {
         <View style={styles.header}>
           <Text style={styles.title}>Before we start</Text>
           <Text style={styles.subtitle}>
-            Solis uses your camera and microphone to guide you in real time.
+            ChefAI uses your camera and microphone to guide you in real time.
             Here is exactly what we do — and don't do — with your data.
           </Text>
         </View>
@@ -133,7 +133,7 @@ export default function ConsentScreen() {
         <View style={styles.policyNote}>
           <Text style={styles.policyNoteText}>
             Full privacy policy available at chefai.app/privacy. By continuing,
-            you confirm you have read and understood how Solis uses your data.
+            you confirm you have read and understood how ChefAI uses your data.
           </Text>
         </View>
 

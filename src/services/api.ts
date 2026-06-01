@@ -11,8 +11,8 @@
 //  BUG-36/37/38/39/40: all previous fixes preserved.
 
 const SUPABASE_URL    = process.env.EXPO_PUBLIC_SUPABASE_URL;
-// LATENCY-FIX: was 55s — 8s matches GPT-4o p95 latency for cooking context
-const CALL_TIMEOUT_MS  = 8_000;
+// LATENCY-FIX: was 8s — 12s covers Supabase cold-start (4-6s) + GPT-4o p95
+const CALL_TIMEOUT_MS  = 12_000;
 // LATENCY-FIX: was 15s — cold start already happened on first attempt
 const RETRY_TIMEOUT_MS = 4_000;
 
@@ -26,6 +26,8 @@ const RETRY_TIMEOUT_MS = 4_000;
 // then restore. This is invisible to TTS which reads the final string.
 const ABBREV_PATTERN = /\b(approx|tbsp|tsp|oz|lbs?|mins?|hrs?|temp|no|vs|etc|fig|dept|est|avg|max|min|vol|wt|qty)\./gi;
 const ABBREV_PLACEHOLDER = '\u2060'; // word-joiner — zero-width, ignored by TTS
+// Module-level restore regex — avoids creating a new RegExp on every call/match
+const ABBREV_RESTORE_RE = new RegExp(ABBREV_PLACEHOLDER, 'g');
 
 function extractSentences(text: string): [string[], string] {
   // Protect abbreviation periods before splitting
@@ -38,13 +40,13 @@ function extractSentences(text: string): [string[], string] {
 
   while ((match = pattern.exec(protected_)) !== null) {
     // Restore abbreviation periods and trim
-    const sentence = match[0].replace(new RegExp(ABBREV_PLACEHOLDER, 'g'), '.').trim();
+    const sentence = match[0].replace(ABBREV_RESTORE_RE, '.').trim();
     if (sentence.length > 3) sentences.push(sentence);
     lastIndex = match.index + match[0].length;
   }
 
   // Restore placeholder in remainder too
-  const remainder = protected_.slice(lastIndex).replace(new RegExp(ABBREV_PLACEHOLDER, 'g'), '.');
+  const remainder = protected_.slice(lastIndex).replace(ABBREV_RESTORE_RE, '.');
   return [sentences, remainder];
 }
 
@@ -134,7 +136,6 @@ async function parseStreamingWithCallback(
   const decoder   = new TextDecoder();
   let buffer      = '';
   let accumulated = '';       // full response text (for JSON parse / __meta detection)
-  let textBuffer  = '';       // unused after fix, kept for compat
   // FIX-6: track count of sentences already fired (not a boolean) so that
   // multi-sentence responses don't re-fire sentence[1..N] on every subsequent delta.
   let sentencesFired = 0;
@@ -194,7 +195,6 @@ async function parseStreamingWithCallback(
 
           if (!delta) continue;
           accumulated += delta;
-          textBuffer  += delta;
 
           // FIX-6: fire only new sentences (by index) so multi-sentence responses
           // don't re-fire sentence[1..N] on every subsequent delta.
@@ -292,6 +292,22 @@ export async function callChefAIStreaming(
     clearTimeout(timeout);
 
     if (!res.ok) {
+      // FIX: on 5xx, retry once via the non-streaming path (same as callChefAI).
+      // Previously returned null immediately — a cold-start 500 silently dropped
+      // the trigger with no retry. Fire onSentence on the fallback response so
+      // cooking-session still marks the call as "streamed" and skips TTS.
+      if (res.status >= 500) {
+        console.warn(`[api] callChefAIStreaming: HTTP ${res.status} — retrying without streaming (trigger: ${payload.trigger_type})`);
+        const fallback = await attemptCall(payload, sessionToken, true);
+        if (fallback) {
+          const responseText = (fallback?.response as string) ?? '';
+          if (responseText && responseText.length > 4 &&
+              !responseText.startsWith('{') && !responseText.startsWith('"')) {
+            onSentence(responseText);
+          }
+        }
+        return fallback;
+      }
       console.error(`[api] callChefAIStreaming: HTTP ${res.status} for trigger: ${payload.trigger_type}`);
       return null;
     }

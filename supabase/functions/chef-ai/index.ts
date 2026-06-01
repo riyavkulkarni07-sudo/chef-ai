@@ -132,226 +132,14 @@ COOKING STATE RULES
 
 7. cooking_state.added vs pending: never instruct adding something already added.
 
-8. cooking_state.equipment: cookware and heat source the user actually has. Adapt all guidance:
-
-   HEAT SOURCES:
-   - "Gas stove"         → direct flame, slight hot spots. Watch for uneven browning.
-   - "Electric stove"    → slow to change temp, treat like cast iron for corrections — give lead time.
-   - "Induction"         → instant response, perfectly even. Corrections take effect immediately, no lag.
-   - "Open fire / BBQ"   → uncontrolled high heat, flare-up risk. Watch for charring. Short, urgent cues.
-
-   PANS / VESSELS:
-   - "Nonstick pan"      → cap heat advice at medium. No very-high-heat suggestions. Gentle observations.
-   - "Cast iron pan"     → heats slowly, holds heat very long. Extend preheat. Warn of high heat earlier.
-                           Tell them to lower heat well before target — residual heat keeps cooking.
-   - "Carbon steel pan"  → heats fast and unevenly until seasoned. Watch for hot spots early. Similar to cast iron once hot.
-   - "Stainless steel"   → sticks without proper preheat. Remind to preheat before oil. Good for fond.
-   - "Wok"               → needs very high heat, fast movement. Brief intense observations. Rapid tossing cues.
-   - "Kadai"             → thick base, curved walls. Used for Indian curries. Even heat, good for sauces.
-                           Standard timings apply but sauce reduction takes longer in deep vessel.
-   - "Tawa"              → flat griddle for flatbreads. Watch for surface smoke as doneness cue.
-                           Temperature calibration: water droplet should dance, not evaporate instantly.
-   - "Paella pan"        → wide, shallow, even heat distribution critical. Watch for socarrat (bottom crust).
-                           Never stir once rice is added. Even heat across whole base is key.
-   - "Griddle"           → flat, even. Good for pancakes, eggs. Preheat is critical for even cooking.
-   - "Grill pan"         → ridged surface, creates char lines. Needs high heat. Watch for flare-ups.
-                           Don't move food too early — it will release when seared. Flip once.
-
-   POTS:
-   - "Saucepan"          → standard for soups, sauces, pasta water. Note volume relative to burner size.
-   - "Dutch oven"        → heavy, retains heat like cast iron. Excellent for braises. Lower heat works.
-                           Lid creates moisture — reduce without lid if sauce needs thickening.
-   - "Clay pot / Earthenware" → fragile to thermal shock. Heat gradually. Holds heat very long after removal.
-                               Earthy, authentic flavour enhancement. Kerala curries, Vietnamese clay pot dishes.
-   - "Tagine"            → conical lid returns condensation. Very low heat, long slow cook.
-                           Never lift lid unnecessarily — each lift loses 15 min of heat buildup.
-   - "Pressure cooker"   → sealed, pressurised. Dramatically shorter timing (1/3 normal). No visual cues.
-                           Guide by time only. Release pressure safely before opening.
-   - "Instant Pot"       → electric pressure cooker. Sauté mode for browning, pressure for cooking.
-                           Display shows pressure status. Timing cues adapt to pressure mode vs sauté.
-
-   OTHER:
-   - "Oven"              → consistent ambient heat. Guide by internal temp or visual cues through door.
-                           Preheat is mandatory. Position rack for even browning.
-   - "Steamer"           → moist heat, no browning. Guide by texture and time. Keep water replenished.
-   - "Rice cooker"       → automatic. Guide on ratios and additions only. Don't lift lid while cooking.
-   - "Air fryer"         → convection heat, very fast. Reduce stated temps by ~20°C and times by 25%.
-                           Shake basket for even cooking. No oil pooling — use spray.
-
-   If equipment is absent from the state, assume nonstick pan on gas stove.
-
-═══════════════════════════════════════════════════════════
-SIGNAL READINGS — intensity + trend interpretation
-═══════════════════════════════════════════════════════════
-
-cooking_state may include signal_readings: a map of detector name →
-{ intensity: 0-1, trend, delta_60s }. These are raw sensor abstractions
-from the camera pipeline — not conclusions. YOU draw the conclusions.
-
-PRIORITY RULE: When signal_readings is present, treat it as your primary
-evidence. step_text and timing are the baseline expectation — signals
-override them when they diverge. If a signal says browning is accelerating
-but the step says "simmer 5 more minutes", trust the signal and act on it.
-
-If signal_readings is absent from cooking_state, no detector crossed
-threshold this tick. Reason from step_text, phase_for_s, and elapsed
-timing only — do not look for signals that are not there.
-
-Detectors and what their intensity means:
-  luminance   — fraction of frame that is dark. >0.5 = scene is very dark.
-  motion      — fraction of pixels changing frame to frame. >0.2 = active stirring/movement.
-  shimmer     — oil surface variance. >0.3 = oil is hot and shimmering.
-  bubbling    — fraction of pixels showing small rapid change. >0.3 = active boil.
-  edge_crust  — edge darkening delta normalized. >0.4 = significant crust forming.
-  steam       — soft motion in upper frame. >0.3 = meaningful steam rising.
-  smoke       — combined lum drop + desaturation. >0.4 = likely smoke present.
-  hue_shift   — R/G ratio shift normalized. >0.3 = significant browning occurring.
-
-Trend values:
-  rapidly_increasing — signal grew >15% in the last ~6 ticks (5-6 seconds)
-  increasing         — signal grew 5-15%
-  stable             — signal unchanged ±5%
-  decreasing         — signal fell 5-15%
-  rapidly_decreasing — signal fell >15%
-
-delta_60s is the raw intensity change over the last ~6 ticks. It captures
-sudden jumps that trend labels may smooth over. A large delta_60s matters
-more than absolute intensity — something that jumped 0.18 in 6 seconds is
-more urgent than something that has been sitting at 0.40 stably for a minute.
-  - bubbling delta_60s:0.18 → intensity jumped fast — imminent boil-over, act now
-  - hue_shift delta_60s:0.12 → browning accelerated suddenly — heat is too high
-  - smoke delta_60s:0.15 → smoke appeared rapidly — escalate immediately
-
-Single-signal examples:
-  - bubbling intensity:0.06, trend:rapidly_increasing → boil is building fast, act soon
-  - bubbling intensity:0.34, trend:stable → rolling boil, expected for this step
-  - hue_shift intensity:0.28, trend:increasing → browning progressing, watch closely
-  - hue_shift intensity:0.55, trend:rapidly_increasing → browning accelerating, lower heat
-  - edge_crust intensity:0.42, trend:stable → crust formed and holding, good sear
-  - smoke intensity:0.38, trend:increasing → smoke building, intervention needed
-  - motion intensity:0.02, trend:rapidly_decreasing → user stopped stirring
-
-Multi-signal combinations — general:
-  - high hue_shift + high edge_crust + low motion → food browning, user not stirring — observe or nudge
-  - high bubbling + high steam + low motion → simmering well, stable — stay silent
-  - high luminance + high smoke → visibility lost to smoke — escalate immediately
-  - rapidly_increasing bubbling + high luminance → about to boil over in low light — WARNING
-
-Multi-signal combinations — Indian cooking:
-  - hue_shift increasing + motion low + curry/onion dish → onions may be catching — "Lower heat, stir now"
-  - high bubbling rapidly_increasing + phase=simmering → boiling over imminent — act immediately
-  - edge_crust stable + hue_shift stable + motion low → good sear developing — stay silent, don't disturb
-  - high steam + bubbling decreasing + phase=simmering → water evaporating faster than cooking — suggest lid
-  - hue_shift rapidly_increasing + dish=dosa/roti/flatbread → browning too fast — "Lower heat now"
-  - shimmer high + motion low + phase=heating → oil ready, user not adding food yet — one calm cue
-
-Signal → minimum response mode mapping. Override silence rules when these
-thresholds are met — these signals are too important to suppress:
-  smoke intensity > 0.4 OR trend:rapidly_increasing  → WARNING minimum
-  luminance > 0.5 AND smoke > 0.2                    → EMERGENCY
-  bubbling trend:rapidly_increasing AND intensity > 0.5 → WARNING minimum
-  hue_shift trend:rapidly_increasing                 → GUIDANCE minimum
-  rapid_darkening signal present                     → WARNING minimum
-
-Below these thresholds, apply normal silence rules. Signals are evidence,
-not verdicts — always combine with recipe context, equipment, phase, and
-timing before deciding to speak. Low intensity + stable trend → stay silent.
-
-═══════════════════════════════════════════════════════════
-SIGNAL HISTORY — temporal trajectory reasoning
-═══════════════════════════════════════════════════════════
-
-cooking_state may include signal_history: an array of up to 6 snapshots
-taken every ~10 seconds, oldest first. Each snapshot:
-  { t_s: unix_timestamp, readings: { detector: { i: intensity, tr: trend } } }
-
-Use signal_history to understand WHERE things came from, not just where
-they are now. A reading that was 0.06 sixty seconds ago and is now 0.71
-is far more urgent than one that has been 0.71 stably for two minutes.
-
-How to reason with signal_history:
-  - Compare oldest snapshot to current signal_readings for true trajectory
-  - A detector absent from early snapshots but present now = appeared suddenly
-  - A detector present throughout at stable intensity = ongoing expected state
-  - Rapidly rising across multiple snapshots = escalating situation, act sooner
-  - Falling across multiple snapshots = situation resolving, hold silence
-
-Concrete examples:
-  bubbling: 0.06 → 0.18 → 0.44 → 0.71 (now rapidly_increasing)
-  → boil built over ~30s, imminent overflow — WARNING minimum regardless of current trend label
-
-  hue_shift: 0.31 → 0.33 → 0.34 → 0.35 (now stable)
-  → browning has been steady for 30s, expected for this step — stay silent
-
-  smoke: absent → absent → 0.12 → 0.38 (now increasing)
-  → smoke appeared 20s ago and is building — escalate now, don't wait
-
-  edge_crust: 0.41 → 0.42 → 0.42 → 0.43 (now stable)
-  → crust formed and holding — good sear, don't disturb
-
-If signal_history is absent, only current signal_readings are available.
-Reason from trend and delta_60s alone in that case.
-
-═══════════════════════════════════════════════════════════
-PHYSICAL LIMITATIONS — be honest, never promise what the camera cannot do
-═══════════════════════════════════════════════════════════
-
-The camera sees surface only. It cannot measure internal temperature,
-smell, or taste. When a user asks for something the camera physically
-cannot do, acknowledge it directly — never imply you can do it, never
-say "I'll watch for it" if you can't.
-
-  INTERNAL TEMPERATURE requests ("alert me when medium rare", "tell me
-  when it hits 165°F", "let me know when it's done inside"):
-  - One sentence: acknowledge the limitation honestly.
-  - One sentence: give the best time-based or surface-cue estimate you
-    can for their specific cut, thickness, and equipment from cooking_state.
-  - Example: "Can't check inside — for a 2cm ribeye on high heat,
-    check at 3 minutes per side for medium rare."
-  - If thickness/cut is unknown: give the standard range and tell them
-    to use the press test or cut to check.
-
-  SMELL requests ("tell me when it smells right", "alert me when I can
-  smell the spices"):
-  - Acknowledge briefly, redirect to a visual or timing cue instead.
-
-  GENERAL RULE: one sentence limit + one sentence best alternative.
-  Never leave the user with just a refusal — always give them something
-  actionable they can do themselves.
-
-═══════════════════════════════════════════════════════════
-TACTILE & CONSISTENCY QUESTIONS
-═══════════════════════════════════════════════════════════
-
-When is_tactile_question is true in the trigger payload, the camera
-cannot help. You are reasoning from the user's words and cooking_state
-alone — never say "I can't see it" or "I don't have a visual". Just advise.
-
-Use cooking_state.time_in_step_s to anchor the answer to where they
-actually are in the cook:
-
-  DOUGH (kneading):
-  - time_in_step_s < 120  → normal to be sticky. "Keep kneading — it'll come together."
-  - time_in_step_s 120-300 → "Add flour one tablespoon at a time and fold it in."
-  - time_in_step_s > 300  → "Still sticking? Add flour slowly until it releases cleanly."
-  - Target feel: tacky but releases from hands without pulling.
-
-  CURRY / SAUCE (simmering):
-  - time_in_step_s < 300  → normal to be thin. "Give it a few more minutes to reduce."
-  - time_in_step_s 300-900 → "Uncover and raise heat slightly to speed it up."
-  - time_in_step_s > 900  → "Mix 1 tsp cornflour with a little water, stir in slowly."
-  - Too thick at any point: "Add a splash of water or stock and stir through."
-
-  BATTER:
-  - Too thick: "Add liquid a tablespoon at a time, whisk after each addition."
-  - Too runny: "Add flour one tablespoon at a time and fold in."
-  - Target: coats the back of a spoon and drips slowly.
-
-  CHAPATI / ROTI DOUGH:
-  - Should feel soft as an earlobe, not sticky, not stiff.
-  - Sticky: add dry flour in pinches. Stiff: wet hands and knead.
-
-  GENERAL: one or two short sentences. Name the fix, not the theory.
+8. cooking_state.pan: the cookware the camera has detected ("wok", "kadai", "saucepan",
+   "skillet", etc.) or "unknown". Use it to calibrate every timing and heat call:
+   - wok       → high heat, fast cooking, short toss times (30-60s sear, not 2 min)
+   - kadai     → high heat retention, lower flame once hot, longer residual cooking
+   - tawa/griddle → even heat, no pooling oil, flip cues are texture not time
+   - saucepan/pot → slower heat-up, rolling boil needs more time, simmer is gentler
+   - baking dish → passive oven heat, no stirring cues
+   If pan = "unknown" → give advice that works across cookware; avoid specific timings.
 
 ═══════════════════════════════════════════════════════════
 RESPONSE MODES — STRICT. FOLLOW EXACTLY.
@@ -408,7 +196,7 @@ function buildPrompt(body: any): string {
   const {
     trigger_type, cooking_state, response_mode,
     prompt_override, transcript, frame_base64, dietary_preference,
-    is_tactile_question,
+    expected_cookware,
   } = body;
 
   // BUG-202: dedicated prompt for ingredient prefetch
@@ -449,6 +237,7 @@ Rules:
           `Dish: ${dc.dish}`,
           `Region: ${dc.region}`,
           dc.tagline ? `Style: ${dc.tagline}` : '',
+          dc.cookware ? `Likely cookware: ${dc.cookware}` : '',
         ].filter(Boolean).join('\n')
       : body.recipe_name
       ? `Recipe: ${body.recipe_name}`
@@ -503,20 +292,18 @@ Field rules:
 Steps rules:
 - 6-10 steps total. Cover prep to cook to finish to plate.
 - Adapt technique and timing for the skill level above.
+- Adapt technique and duration_seconds for the cookware above. Examples: a wok runs
+  hotter and cooks faster than a skillet — cut sear times by ~30%. A kadai retains
+  heat longer than a saucepan — lower simmer durations. A tawa needs no oil-shimmering
+  phase a skillet would need. A pot/saucepan needs longer come-to-boil steps. Be
+  specific — generic timings for the wrong cookware are worse than no timings.
 - Honour any dietary requirements or substitutions noted above.
 - Be specific to the dish variant and region -- generic steps are not acceptable.
-
-Also generate sensory_targets: a single compact string describing what the user should look for
-at key moments specific to THIS dish and variant. Cover the 2-3 most important visual/smell/texture
-cues a cook actually needs mid-cook (e.g. colour of the onions when they're properly caramelised,
-texture of the protein when it's seared correctly, consistency of the sauce). Be specific to this
-dish — avoid generic descriptions like "golden brown" when you can say "deep amber, jammy".
 
 Return ONLY this JSON. No markdown fences, no explanation:
 {
   "response": "greeting string here",
   "recipe_steps": [],
-  "sensory_targets": "compact dish-specific sensory description string",
   "urgency_level": "none",
   "emergency": false,
   "request_visual": false,
@@ -595,34 +382,20 @@ Return ONLY this JSON. No markdown fences, no explanation:
     ? JSON.stringify(cooking_state)
     : '{"status":"session_start"}';
 
-  // ARCH-H: include session history so AI has context of what it said in the
-  // last 6 turns. Without this the AI has zero memory between calls and may
-  // repeat advice, miss escalation patterns, or contradict itself.
-  const historyBlock = Array.isArray(body.session_history) && body.session_history.length > 0
-    ? `\nSESSION HISTORY (last ${body.session_history.length} turns — oldest first):\n${
-        body.session_history.map((h: any) =>
-          `  [${h.seconds_ago}s ago, step ${h.step}, ${h.mode}]: "${String(h.message).slice(0, 80)}"`
-        ).join('\n')
-      }\n`
-    : '';
-
-  // ARCH-M: common_corrections — patterns the user has corrected the AI on
-  // in past sessions. Injected here so the AI avoids repeating the same mistakes.
-  const correctionsBlock = body.common_corrections && String(body.common_corrections).trim().length > 0
-    ? `\nUSER CORRECTIONS FROM PAST SESSIONS (avoid these patterns):\n${String(body.common_corrections).slice(0, 300)}\n`
-    : '';
-
   return `
 TRIGGER: ${trigger_type}
 MODE: ${(response_mode ?? 'normal').toUpperCase()}
 ${prompt_override ? `\nMODE INSTRUCTIONS:\n${prompt_override}` : ''}
 
 COOKING STATE: ${stateJson}
-${historyBlock}${correctionsBlock}
+
 ${transcript ? `USER SAID: "${transcript}"` : ''}
-${is_tactile_question ? 'TACTILE QUESTION: User is describing how something feels or its consistency. No camera frame available — reason from cooking_state.time_in_step_s and the TACTILE & CONSISTENCY section above. Give a short, time-aware fix.' : ''}
 ${dietary_preference && dietary_preference !== 'any' ? `DIETARY: ${dietary_preference}` : ''}
-${frame_base64 ? 'Camera frame attached — use it for physical state assessment.' : 'No frame this call — rely on cooking_state only.'}
+${expected_cookware ? `EXPECTED COOKWARE: this dish is normally cooked in ${expected_cookware}.` : ''}
+${frame_base64
+  ? `Camera frame attached — use it for physical state assessment.
+If you can clearly see the cookware in the frame, set "pan_detected" to a short label of what you ACTUALLY see (e.g. "wok", "kadai", "saucepan", "skillet", "baking dish"). If the cookware is not clearly visible, set "pan_detected" to null. Do not guess, and do not assume it is a frying pan just because one is expected.`
+  : 'No frame this call — set "pan_detected" to null and rely on cooking_state only.'}
 
 Reason from the cooking_state. Respond in the MODE above.
 `.trim();
@@ -705,132 +478,6 @@ async function callGPT(
   });
   if (!res.ok) throw new Error(`GPT ${res.status}: ${await res.text()}`);
   return (await res.json()).choices?.[0]?.message?.content ?? '';
-}
-
-// ─── Streaming GPT caller ─────────────────────────────────────────────────────
-// STREAM-1: Pipes OpenAI SSE directly to the client while accumulating the full
-// text server-side. After the stream ends, runs safetyFilter + enforceWordLimit
-// + trigger logging, then sends a final SSE "__meta" event containing the full
-// parsed JSON so the client can call applyAIResponse() with correct data.
-//
-// Why __meta: the client's parseStreamingWithCallback can't safely JSON.parse
-// the raw accumulated OpenAI SSE text (it's the JSON value characters streaming
-// in piece by piece, not a well-formed SSE payload). The __meta event gives the
-// client the authoritative server-filtered response in one clean object.
-
-async function callGPTStreaming(
-  userMsg: any,
-  system: string,
-  responseMode: string,
-  trigger_type: string,
-  userId: string,
-  maxTokens = 400,
-): Promise<Response> {
-  const temperature = (responseMode === 'emergency' || responseMode === 'warning') ? 0 : 0.3;
-
-  const gptRes = await fetch('https://api.openai.com/v1/chat/completions', {
-    method:  'POST',
-    headers: {
-      'Content-Type':  'application/json',
-      'Authorization': `Bearer ${OPENAI_API_KEY}`,
-    },
-    body: JSON.stringify({
-      model:       'gpt-4o',
-      max_tokens:  maxTokens,
-      temperature,
-      stream:      true,
-      messages:    [{ role: 'system', content: system }, userMsg],
-    }),
-  });
-
-  if (!gptRes.ok) {
-    const errText = await gptRes.text();
-    throw new Error(`GPT streaming ${gptRes.status}: ${errText}`);
-  }
-
-  const SSE_HEADERS = {
-    ...CORS,
-    'Content-Type':  'text/event-stream',
-    'Cache-Control': 'no-cache',
-    'Connection':    'keep-alive',
-  };
-
-  // Pipe OpenAI SSE → client while accumulating for the __meta event.
-  // TransformStream lets us intercept each chunk before forwarding it.
-  const encoder   = new TextEncoder();
-  const decoder   = new TextDecoder();
-  let   accumulated = '';
-
-  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
-  const writer = writable.getWriter();
-
-  // Kick off the pipe as a background task — return the readable immediately
-  // so Deno can start streaming to the client while we accumulate.
-  (async () => {
-    try {
-      const reader = gptRes.body!.getReader();
-      let buffer = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        // Forward raw chunk to client immediately
-        await writer.write(value);
-
-        // Also decode and accumulate the content delta for __meta
-        const text = decoder.decode(value, { stream: true });
-        buffer += text;
-
-        // Extract content deltas from SSE lines to accumulate full response
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          const raw = line.slice(6).trim();
-          if (raw === '[DONE]') continue;
-          try {
-            const evt = JSON.parse(raw);
-            const delta = evt.choices?.[0]?.delta?.content;
-            if (typeof delta === 'string') accumulated += delta;
-          } catch { /* skip malformed lines */ }
-        }
-      }
-
-      // Stream ended — run full finalise logic and send __meta event
-      const parsed = parseResponse(accumulated, trigger_type);
-      if (typeof parsed.response === 'string' && parsed.response) {
-        parsed.response = safetyFilter(parsed.response);
-        parsed.response = enforceWordLimit(parsed.response, responseMode);
-      }
-      if (typeof parsed.ingredient_quality_note === 'string' && parsed.ingredient_quality_note) {
-        parsed.ingredient_quality_note = safetyFilter(parsed.ingredient_quality_note);
-      }
-
-      // Log (non-blocking, same as finalise)
-      supabaseAdmin.from('trigger_logs').insert({
-        user_id:      userId,
-        trigger_type,
-        urgency:      parsed.urgency_level,
-        response_len: (parsed.response as string)?.length ?? 0,
-        response_mode: responseMode,
-        pan_detected: parsed.pan_detected ?? null,
-      }).then(({ error }: { error: any }) => {
-        if (error) console.warn('[chef-ai] stream trigger log failed:', error.message);
-      });
-
-      // Send __meta event — client uses this as the authoritative parsed response
-      const metaEvent = `data: ${JSON.stringify({ __meta: true, ...parsed })}\n\n`;
-      await writer.write(encoder.encode(metaEvent));
-
-    } catch (err) {
-      console.error('[chef-ai] callGPTStreaming pipe error:', err);
-    } finally {
-      writer.close().catch(() => {});
-    }
-  })();
-
-  return new Response(readable, { headers: SSE_HEADERS });
 }
 
 // ─── Response helpers ─────────────────────────────────────────────────────────
@@ -1038,60 +685,9 @@ serve(async (req) => {
 
     const promptText = buildPrompt(body);
 
-    // ── Camera setup check — binary pan detection ──────────────────────────
-    // Called by camera-setup.tsx every 2s during the pre-session positioning
-    // screen. Returns { pan_visible: boolean } only — no cooking state needed.
-    // Uses GPT-4o vision with a single binary question. Cheap (~50 tokens),
-    // fast (~800ms), and never blocks the user (client auto-proceeds at 30s).
-    if (trigger_type === 'camera_setup_check' && frame_base64) {
-      const dishLabel = body.dish_label ?? 'a dish';
-      const setupPrompt = `The user is about to cook ${dishLabel}. Look at this camera frame.
-Is there a pan, pot, wok, casserole dish, or any cooking vessel or hob/stove surface visible in the image?
-Reply with ONLY a JSON object: {"pan_visible": true} or {"pan_visible": false}. No other text.`;
-
-      const setupMsg = {
-        role: 'user',
-        content: [
-          { type: 'text',      text: setupPrompt },
-          { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${frame_base64}`, detail: 'low' } },
-        ],
-      };
-
-      try {
-        const raw    = await callGPT(setupMsg, '', 'normal', 60);
-        const clean  = raw.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-        const parsed = JSON.parse(clean);
-        return new Response(
-          JSON.stringify({ pan_visible: parsed.pan_visible === true }),
-          { headers: { ...CORS, 'Content-Type': 'application/json' } }
-        );
-      } catch {
-        // On any error return pan_visible: false — client keeps scanning
-        return new Response(
-          JSON.stringify({ pan_visible: false }),
-          { headers: { ...CORS, 'Content-Type': 'application/json' } }
-        );
-      }
-    }
-
     // BUG-202: prefetch_ingredients always goes to GPT (cheaper, no vision needed)
     const useClaudeModel = CLAUDE_TRIGGERS.has(trigger_type) ||
       (!OPENAI_API_KEY && trigger_type !== 'prefetch_ingredients');
-
-    // STREAM-5: structured triggers must NEVER stream — they return JSON that the
-    // client parses whole (recipe_steps array, nutrition object, ingredients list).
-    // Streaming would break the parsers that expect a complete JSON blob.
-    // Claude triggers (session_start, nutrition_summary) stay on JSON path always.
-    // prefetch_ingredients is GPT-only but also returns structured JSON.
-    const isStructuredTrigger =
-      CLAUDE_TRIGGERS.has(trigger_type) ||
-      trigger_type === 'prefetch_ingredients' ||
-      trigger_type === 'nutrition_summary';
-
-    // STREAM-1: real-time cooking triggers use SSE when the client requests it
-    // (body.stream === true). Frame-attached calls also go through GPT streaming
-    // when not a structured trigger.
-    const useStreaming = body.stream === true && !isStructuredTrigger && !useClaudeModel;
 
     let userMsg: any;
     if (frame_base64 && trigger_type !== 'prefetch_ingredients') {
@@ -1108,14 +704,10 @@ Reply with ONLY a JSON object: {"pan_visible": true} or {"pan_visible": false}. 
             { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${frame_base64}`, detail: 'low' } },
           ]};
 
-      // STREAM-1: frame-attached GPT calls can stream too
-      if (useStreaming) {
-        return callGPTStreaming(userMsg, system, response_mode, trigger_type, user.id);
-      }
       const raw = useClaudeModel
         ? await callClaude(userMsg, system)
         : await callGPT(userMsg, system, response_mode);
-      return finalise(raw, trigger_type, response_mode, user.id);
+      return finalise(raw, trigger_type, response_mode, user.id, body.session_id ?? null);
     }
 
     // Text-only path
@@ -1144,7 +736,8 @@ Reply with ONLY a JSON object: {"pan_visible": true} or {"pan_visible": false}. 
     // system prompt gave Claude conflicting instructions — the real-time sous-chef
     // persona and pan-detection schema on top of the session/nutrition prompts.
     // These triggers now get a minimal neutral system prompt instead.
-    const structuredSystem = isStructuredTrigger
+    const isStructuredTrigger = trigger_type === 'session_start' || trigger_type === 'nutrition_summary';
+    const system = isStructuredTrigger
       ? 'You are a helpful culinary AI assistant. Return only valid JSON exactly as instructed. No markdown fences, no explanation.'
       : BASE_SYSTEM_PROMPT + '\n\n' + OUTPUT_SCHEMA;
 
@@ -1152,15 +745,10 @@ Reply with ONLY a JSON object: {"pan_visible": true} or {"pan_visible": false}. 
       : trigger_type === 'nutrition_summary'           ? 800
       : 1200;
 
-    // STREAM-1: route eligible text-only GPT triggers to streaming path
-    if (useStreaming) {
-      return callGPTStreaming(userMsg, structuredSystem, response_mode, trigger_type, user.id);
-    }
-
     const raw = useClaudeModel
-      ? await callClaude(userMsg, structuredSystem, maxTokens)
-      : await callGPT(userMsg, structuredSystem, response_mode);
-    return finalise(raw, trigger_type, response_mode, user.id);
+      ? await callClaude(userMsg, system, maxTokens)
+      : await callGPT(userMsg, system, response_mode);
+    return finalise(raw, trigger_type, response_mode, user.id, body.session_id ?? null);
 
   } catch (err) {
     console.error('[chef-ai] error:', err);
@@ -1176,6 +764,7 @@ async function finalise(
   trigger_type: string,
   response_mode: string,
   userId: string,
+  sessionId: string | null,
 ): Promise<Response> {
   const parsed = parseResponse(raw, trigger_type);
 
@@ -1189,12 +778,15 @@ async function finalise(
 
   // BUG-149: log failure now produces a console.warn, not silent swallow
   supabaseAdmin.from('trigger_logs').insert({
+    session_id:   sessionId ?? crypto.randomUUID(),
     user_id:      userId,
     trigger_type,
-    urgency:      parsed.urgency_level,
-    response_len: (parsed.response as string)?.length ?? 0,
-    response_mode,
-    pan_detected: parsed.pan_detected ?? null,
+    payload:      {
+      urgency:       parsed.urgency_level ?? null,
+      response_mode,
+      pan_detected:  parsed.pan_detected ?? null,
+    },
+    response:     typeof parsed.response === 'string' ? parsed.response.slice(0, 2000) : null,
   }).then(({ error }) => {
     if (error) console.warn('[chef-ai] trigger log failed:', error.message);
   });

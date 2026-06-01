@@ -39,15 +39,24 @@ interface UserState {
   isProfileLoading: boolean;
   profileError:     string | null;
 
+  // Onboarding flow flag — mirrors AsyncStorage(ONBOARDING_KEY) but is reactive
+  // so the route guard in _layout.tsx re-evaluates the moment onboarding completes
+  // (avoids the stale-flag redirect bounce).
+  onboardingComplete: boolean;
+
   // ── Actions ───────────────────────────────────────────────────────────────
   setUserId:        (id: string)    => void;
   clearUserId:      ()              => void;
   setAccessToken:   (token: string) => void;
   clearAccessToken: ()              => void;
+  setEmail:         (email: string | null) => void;
+  clearEmail:       ()              => void;
 
   setProfile:     (profile: UserProfile) => void;
   setProfileLoading: (loading: boolean)  => void;
   setProfileError:   (error: string | null) => void;
+
+  setOnboardingComplete: (complete: boolean) => void;
 
   // BUG-65: updateProfile queues updates if profile hasn't loaded yet
   updateProfile:  (updates: Partial<UserProfile>) => void;
@@ -64,6 +73,7 @@ export const useUserStore = create<UserState>()((set, get) => ({
   profile:          null,
   isProfileLoading: false,
   profileError:     null,
+  onboardingComplete: false,
 
   setUserId:        (id)    => set({ userId: id }),
   clearUserId:      ()      => set({ userId: null }),
@@ -92,6 +102,8 @@ export const useUserStore = create<UserState>()((set, get) => ({
 
   // BUG-67: explicit error state setter
   setProfileError: (error) => set({ profileError: error, isProfileLoading: false }),
+
+  setOnboardingComplete: (complete) => set({ onboardingComplete: complete }),
 
   // BUG-65: if profile hasn't loaded yet, queue the update.
   // Queued updates are flushed when setProfile is called.

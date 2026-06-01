@@ -1,48 +1,26 @@
 // src/engine/VoiceEngine.ts
-// Tap-to-talk + wake word ("Hey Chef") recording engine.
+// Tap-to-talk recording engine + STT.
 //
-// ALIVE IMPACT: VoiceEngine is the user's direct line to the AI.
-// Every bug here either silences the user (token missing, STT fails silently)
-// or misclassifies their intent (panic treated as question). Both make the AI
-// feel unresponsive and unaware. Arch gap M (common_corrections persistence)
-// is also wired here — corrections are the only per-user personalization signal.
+// WAKE WORD: On-device "Hey Chef" detection runs in WakeWordEngine.ts using
+// three ONNX models (openWakeWord). WakeWordEngine pauses its AudioRecord
+// before calling startListening() so there is no mic contention. Manual mic
+// presses should also call wakeWordEngine.pause() before startListening().
 //
-// Fixes applied:
-//  BUG-113: activeRecording null check in startListening finally block.
-//           If createAsync threw, activeRecording was null but we still
-//           called stopAndUnloadAsync on it — native crash on some Android versions.
-//  BUG-114: wakeWordActive set to false synchronously at start of
-//           stopWakeWordListener. Rapid background/foreground cycles could
-//           start a new listener before the old one stopped, leaving two
-//           Porcupine instances competing for the microphone.
-//  BUG-115: abortRecording checks activeRecording before calling stop/unload.
-//  BUG-116: handleTranscript logs when CookingStateEngine not initialized.
-//           Dropped voice intents are now visible in dev logs.
-//  BUG-117: PANIC_PATTERN dead code removed — classifyVoiceIntent handles
-//           all classification, PANIC_PATTERN was redundant.
-//  BUG-118: startListening guards against empty/missing userToken.
-//           Empty token → STT 401 → transcript silently discarded.
-//           Now surfaces an error to the user via TTS.
+// ALIVE IMPACT: VoiceEngine is the user's direct line to the AI. A bug here
+// either silences the user (token missing, STT fails silently) or misclassifies
+// their intent (panic treated as question).
 //
-//  ARCH-M:  common_corrections wired. When the user corrects the AI
-//           ("no, I said medium heat not low heat"), the correction is
-//           persisted to user_profiles.common_corrections so future sessions
-//           start with that context. This is the only real personalization loop.
+// Behaviour preserved from previous revision:
+//  - empty/missing token guard (surfaces an error via TTS instead of silent 401)
+//  - null activeRecording guards in the finally / abort paths
+//  - common_corrections persistence (ARCH-M)
 
 import { Audio } from 'expo-av';
 import * as FileSystem from 'expo-file-system';
 import { AppState } from 'react-native';
-import {
-  WakeWord,
-  getWakeWordEmitter,
-  isWakeWordAvailable,
-  WAKE_WORD_EVENT,
-  WAKE_WORD_SENSITIVITY,
-} from '../modules/WakeWordNative';
 import { TriggerEngine } from './TriggerEngine';
 import { ResponsePolicyEngine } from './ResponsePolicyEngine';
 import { CookingStateEngine } from './CookingStateEngine';
-import { ReflexEngine } from './ReflexEngine';
 import { PresenceDetector } from './PresenceDetector';
 import type { TTSService } from '../services/tts';
 import { callSTTEdgeFunction } from '../services/tts';
@@ -50,12 +28,11 @@ import { supabase } from '../services/supabase';
 import { useUserStore } from '../stores/userStore';
 
 const SILENCE_THRESHOLD_DB = -40;
-// LATENCY-FIX: was 1200ms — 700ms cuts off faster after user finishes speaking
-// without risking cutting off mid-sentence. Saves ~500ms per voice query.
+// LATENCY-FIX: 700ms cuts off faster after the user finishes speaking
+// without risking cutting off mid-sentence.
 const SILENCE_DURATION_MS  = 700;
-const MIN_SPEECH_MS        = 400;  // was 500ms — slightly more responsive
-// LATENCY-FIX: was 10000ms — 7s max. Most cooking questions are 2-4 seconds.
-// Users holding the button too long is handled by the silence detection anyway.
+const MIN_SPEECH_MS        = 400;
+// LATENCY-FIX: 7s max. Most cooking questions are 2-4 seconds.
 const MAX_RECORDING_MS     = 7_000;
 
 const RESUME_PHRASES = [
@@ -63,7 +40,6 @@ const RESUME_PHRASES = [
 ];
 
 // ARCH-M: patterns that signal the AI made a correction-worthy mistake.
-// When these are detected, the transcript is persisted as a user correction.
 const CORRECTION_PATTERNS = [
   /\b(no[,.]?\s+(i said|i meant|not|that'?s wrong))\b/i,
   /\b(wrong[,.]?\s+(i said|i meant|it'?s))\b/i,
@@ -76,26 +52,20 @@ export class VoiceEngine {
   private userToken        = '';
   private ttsService:       TTSService | null       = null;
   private triggerEngine    = TriggerEngine.getInstance();
-  private presenceDetector = PresenceDetector.getInstance(); // BUG-107: singleton
+  private presenceDetector = PresenceDetector.getInstance();
   private onMicStateChange: ((active: boolean) => void) | null = null;
   private onAudioLevel:     ((level: number) => void) | null   = null;
   private appStateSubscription: any = null;
   private activeRecording: Audio.Recording | null = null;
 
-  // OpenWakeWord state
-  private wakeWordActive         = false;
-  private wakeWordRestartPending = false;
-  private wakeWordSubscription: { remove: () => void } | null = null;
-
   init(
     ttsService: TTSService,
-    _presenceDetector: any, // kept for call-site compat — now uses singleton
+    _presenceDetector: any, // kept for call-site compat — uses the singleton
     userToken: string,
     _frameAnalyser?: unknown,
   ): void {
     this.ttsService = ttsService;
     this.userToken  = userToken;
-    // Note: presenceDetector arg ignored — VoiceEngine uses the singleton directly
   }
 
   setToken(token: string): void                            { this.userToken = token; }
@@ -103,15 +73,13 @@ export class VoiceEngine {
   setAudioLevelHandler(fn: (level: number) => void): void { this.onAudioLevel = fn; }
 
   async start(): Promise<void> {
+    // Abort any in-progress recording when app backgrounds.
+    // WakeWordEngine handles its own background/foreground lifecycle separately.
     this.appStateSubscription = AppState.addEventListener('change', (nextState) => {
-      if (nextState !== 'active') {
-        if (this.isRecording) this.abortRecording();
-        void this.stopWakeWordListener();
-      } else {
-        void this.startWakeWordListener();
+      if (nextState !== 'active' && this.isRecording) {
+        this.abortRecording();
       }
     });
-    await this.startWakeWordListener();
   }
 
   stop(): void {
@@ -120,67 +88,6 @@ export class VoiceEngine {
       this.appStateSubscription = null;
     }
     if (this.isRecording) this.abortRecording();
-    void this.stopWakeWordListener();
-  }
-
-  // ── Wake word listener ─────────────────────────────────────────────────────
-
-  private async startWakeWordListener(): Promise<void> {
-    if (this.wakeWordActive || this.isRecording || this.wakeWordRestartPending) return;
-
-    // Wake word is Android-only — iOS uses tap-to-talk only
-    if (!isWakeWordAvailable) {
-      console.log('[VoiceEngine] wake word not available on this platform — tap-to-talk only');
-      return;
-    }
-
-    try {
-      const emitter = getWakeWordEmitter();
-      if (!emitter) return;
-
-      // Subscribe to wake word detection events BEFORE starting the native listener
-      this.wakeWordSubscription = emitter.addListener(WAKE_WORD_EVENT, () => {
-        console.log('[VoiceEngine] wake word detected — starting recording');
-        if (this.isRecording) return;
-        void this.stopWakeWordListener().then(() =>
-          this.startListening().catch(err =>
-            console.warn('[VoiceEngine] startListening after wake word failed:', err)
-          )
-        );
-      });
-
-      await WakeWord.startListening(WAKE_WORD_SENSITIVITY);
-      this.wakeWordActive = true;
-      console.log('[VoiceEngine] OpenWakeWord listener active');
-
-    } catch (err) {
-      console.warn('[VoiceEngine] wake word failed to start (tap-to-talk still works):', err);
-      this.wakeWordSubscription?.remove();
-      this.wakeWordSubscription = null;
-      this.wakeWordActive = false;
-
-      // Retry after 3s — same pattern as the old Porcupine implementation
-      if (!this.wakeWordRestartPending) {
-        this.wakeWordRestartPending = true;
-        setTimeout(() => {
-          this.wakeWordRestartPending = false;
-          void this.startWakeWordListener();
-        }, 3000);
-      }
-    }
-  }
-
-  private async stopWakeWordListener(): Promise<void> {
-    // Set flag synchronously — prevents double-start on rapid cycles (same as BUG-114 fix)
-    this.wakeWordActive = false;
-    this.wakeWordSubscription?.remove();
-    this.wakeWordSubscription = null;
-    try {
-      await WakeWord.stopListening();
-    } catch {
-      // Ignore — module may already be stopped
-    }
-    console.log('[VoiceEngine] wake word listener stopped');
   }
 
   // ── startListening ─────────────────────────────────────────────────────────
@@ -188,16 +95,15 @@ export class VoiceEngine {
   async startListening(): Promise<void> {
     if (this.isRecording) return;
 
-    // BUG-118: guard against missing or empty token.
-    // An empty token → STT 401 → transcript silently discarded.
-    // The user thinks ChefAI heard them — it didn't. Surface the error.
+    // Guard against missing or empty token — an empty token → STT 401 →
+    // transcript silently discarded. Surface the error to the user instead.
     if (!this.userToken) {
       console.warn('[VoiceEngine] no auth token — cannot record');
       this.ttsService?.speak("I couldn't connect — please try again.");
       return;
     }
 
-    // BUG-104: voice activity resets presence detector
+    // Voice activity resets the presence detector — the user is clearly here.
     this.presenceDetector.onVoiceActivity();
 
     this.isRecording = true;
@@ -226,8 +132,8 @@ export class VoiceEngine {
 
       await new Promise<void>((resolve) => {
         meteringInterval = setInterval(async () => {
-          // FIX BUG-2: abortRecording() can null activeRecording from the AppState
-          // listener while this interval is mid-tick. Guard before every access.
+          // abortRecording() can null activeRecording from the AppState listener
+          // mid-tick. Guard before every access.
           if (shouldStop || isPolling || !this.activeRecording) { resolve(); return; }
           isPolling = true;
 
@@ -287,7 +193,7 @@ export class VoiceEngine {
         transcript = await callSTTEdgeFunction(audioBase64, this.userToken);
       } catch (err) {
         console.warn('[VoiceEngine] STT failed:', err);
-        // BUG-118: STT failure is now visible — don't silently discard
+        // STT failure is visible — don't silently discard.
         this.ttsService?.speak("I didn't catch that — please try again.");
         return;
       }
@@ -298,9 +204,9 @@ export class VoiceEngine {
       console.warn('[VoiceEngine] recording error:', err);
     } finally {
       if (meteringInterval) clearInterval(meteringInterval);
-      // BUG-113: guard against null activeRecording in finally.
-      // If createAsync threw, activeRecording is null. Calling stopAndUnloadAsync
-      // on null caused a native crash on some Android versions.
+      // Guard against null activeRecording in finally. If createAsync threw,
+      // activeRecording is null; calling stopAndUnloadAsync on null crashes
+      // on some Android versions.
       if (this.activeRecording) {
         await this.activeRecording.stopAndUnloadAsync().catch(() => {});
         this.activeRecording = null;
@@ -310,23 +216,18 @@ export class VoiceEngine {
       this.onMicStateChange?.(false);
       this.onAudioLevel?.(0);
       await this.ttsService?.restoreFromRecording();
-
-      // Restart wake word after mic is free
-      setTimeout(() => void this.startWakeWordListener(), 500);
     }
   }
 
   pauseSession(): void {
     this.presenceDetector.onPauseCommand();
     this.triggerEngine.setPaused(true);
-    this.stopWakeWordListener();
   }
 
   resumeSession(): void {
     this.presenceDetector.onResumeCommand();
     this.triggerEngine.setPaused(false);
     this.triggerEngine.enqueueStepCheck();
-    void this.startWakeWordListener();
   }
 
   // ── handleTranscript ───────────────────────────────────────────────────────
@@ -339,60 +240,30 @@ export class VoiceEngine {
       return;
     }
 
-    // ALIVE-D: pass cooking phase to classifyVoiceIntent for context-aware intent.
-    // "Is this burning?" at heating = panic. Same phrase during deliberate browning = question.
+    // Pass cooking phase to classifyVoiceIntent for context-aware intent.
     const currentState = CookingStateEngine.getInstance().get();
     const cookingPhase = currentState?.inferred.current_phase ?? 'idle';
 
-    // BUG-116: log when CookingStateEngine is not initialized.
-    // This happens if the user speaks before session_start completes.
     if (!currentState) {
       console.warn('[VoiceEngine] CookingStateEngine not initialized — voice intent processing with no state context');
     }
 
     const { intent, stress } = ResponsePolicyEngine.classifyVoiceIntent(transcript, cookingPhase);
 
-    // ARCH-M: check if this transcript contains a user correction.
-    // If so, persist it to common_corrections for future sessions.
+    // ARCH-M: persist a user correction for future sessions.
     if (intent === 'update' && CORRECTION_PATTERNS.some(p => p.test(transcript))) {
       void this.persistCorrection(transcript);
     }
 
-    // Update CookingStateEngine so the next AI call knows user state
     if (currentState) {
       CookingStateEngine.getInstance().onVoiceInput(transcript, intent, stress);
     }
 
     const priority = (stress === 'panicked' || intent === 'panic') ? 'emergency' : 'user';
-
-    // FIX-3/7: Topic routing — try answering common state questions locally
-    // before paying for an AI round-trip. Only applies to non-panic questions
-    // where the state engine already has a confident answer (oil, heat, next
-    // ingredient). Panic and updates always go to the AI — they need context.
-    if (intent === 'question' && priority !== 'emergency' && currentState) {
-      const reflexAnswer = ReflexEngine.getInstance().tryAnswerVoiceQuestion(transcript, currentState);
-      if (reflexAnswer) {
-        console.log('[VoiceEngine] reflex answered voice Q:', reflexAnswer.slice(0, 50));
-        this.ttsService?.speak(reflexAnswer);
-        this.triggerEngine.notifySpoken();
-        // Record in alert history so the AI knows this was said on the next real call.
-        // Intentionally omit urgency_level — applyAIResponse checks it with a truthy
-        // test and 'none' is truthy, which would incorrectly reset current_risk to 'low'
-        // even if the actual cooking risk is medium/high.
-        CookingStateEngine.getInstance().applyAIResponse(
-          { response: reflexAnswer },
-          'normal',
-        );
-        return;
-      }
-    }
-
     await this.triggerEngine.enqueueVoice(transcript, priority);
   }
 
-  // ARCH-M: persist user correction to user_profiles.common_corrections.
-  // Future sessions start with this context: the AI knows what this user
-  // commonly gets wrong about, or what they commonly correct.
+  // ARCH-M: persist user correction to the profile.
   private async persistCorrection(transcript: string): Promise<void> {
     try {
       const userId  = useUserStore.getState().userId;
@@ -403,23 +274,19 @@ export class VoiceEngine {
       const timestamp = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
       const newEntry  = `[${timestamp}] ${transcript.slice(0, 100)}`;
 
-      // Keep the last 5 corrections — don't let it grow unbounded
       const entries    = existing.split('\n').filter(Boolean);
       entries.push(newEntry);
       const trimmed    = entries.slice(-5).join('\n');
 
-      // BUG-2 FIX: table is 'profiles' not 'user_profiles'
       await supabase
         .from('profiles')
         .update({ common_corrections: trimmed })
         .eq('id', userId);
 
-      // Update local store so the next buildPayload picks it up
       useUserStore.getState().updateProfile({ common_corrections: trimmed });
 
       console.log('[VoiceEngine] correction persisted:', newEntry);
     } catch (err) {
-      // Non-fatal — personalization is best-effort
       console.warn('[VoiceEngine] failed to persist correction:', err);
     }
   }
@@ -429,7 +296,6 @@ export class VoiceEngine {
     this.onMicStateChange?.(false);
     this.onAudioLevel?.(0);
 
-    // BUG-115: guard against null before calling native methods
     if (this.activeRecording) {
       const rec = this.activeRecording;
       this.activeRecording = null;

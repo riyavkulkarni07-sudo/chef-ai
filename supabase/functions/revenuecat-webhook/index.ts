@@ -220,12 +220,10 @@ serve(async (req) => {
 
     // Log the raw event for audit
     db.from('trigger_logs').insert({
+      session_id:   crypto.randomUUID(),
       user_id:      userId,
       trigger_type: `webhook:${type}`,
-      urgency:      'none',
-      response_len: 0,
-      response_mode:'webhook',
-      pan_detected: null,
+      payload:      { event_type: type, source: 'revenuecat' },
     }).catch(() => {});
 
     return new Response(JSON.stringify({ received: true }), {

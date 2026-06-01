@@ -3130,3 +3130,89 @@ export function getDishById(id: string): import('../types').Dish | undefined {
   const normalised = id.replace(/-/g, '_');
   return ALL_DISHES.find(d => d.id === normalised || d.id === id);
 }
+
+// ─── Cookware inference ─────────────────────────────────────────────────────────
+// Derives the expected cookware for a dish from its name / tags / category,
+// so the AI can (a) know what the user is likely using and (b) report the
+// cookware it actually sees instead of always saying "pan". Pure function,
+// no per-dish data entry required. Returns a short human-readable label.
+export function inferCookware(dish: Dish | null | undefined): string {
+  if (!dish) return 'a frying pan or skillet';
+
+  const name = dish.name.toLowerCase();
+  const tags = (dish.tags ?? []).map(t => t.toLowerCase());
+  const cats = (dish.category ?? []).map(c => c.toLowerCase());
+  const sub  = (dish.sub_category ?? '').toLowerCase();
+
+  const has = (...keys: string[]) =>
+    keys.some(k => tags.includes(k) || name.includes(k) || cats.includes(k) || sub === k);
+
+  // No-cook / assembly / cold dishes — no stovetop cookware expected.
+  if (
+    has('no-bake', 'no-cook', 'salad', 'drinks', 'drink', 'beverage', 'smoothie') ||
+    name.includes('guacamole') || name.includes('hummus') || name.includes('lassi') ||
+    name.includes('sushi') || name.includes('tiramis')
+  ) {
+    return 'no stovetop cookware (a cold / no-cook or assembly dish)';
+  }
+
+  // Oven / baking dish.
+  if (
+    has('baked', 'roast', 'pizza', 'gratin', 'casserole') ||
+    name.includes('lasagna') || name.includes('enchilada') || name.includes('cake') ||
+    name.includes('bread') || name.includes('pie') || name.includes('ribs')
+  ) {
+    return 'an oven and a baking dish (or oven tray)';
+  }
+
+  // Flat griddle / tawa — crepes, dosas, pancakes, flatbreads.
+  if (
+    has('dosa', 'crepe', 'pancake', 'flatbread') ||
+    name.includes('dosa') || name.includes('okonomiyaki') || name.includes('roti') ||
+    name.includes('tortilla') || name.includes('quesadilla')
+  ) {
+    return 'a flat griddle or tawa';
+  }
+
+  // Grill / grill pan.
+  if (
+    has('grilled', 'bbq', 'tandoori', 'kebab', 'kofta') ||
+    name.includes('tikka') || name.includes('shawarma') || name.includes('skewer')
+  ) {
+    return 'a grill or grill pan';
+  }
+
+  // Wok — stir-fries and many East/Southeast Asian dishes.
+  if (
+    has('stir-fry', 'wok', 'dim-sum') ||
+    name.includes('fried rice') || name.includes('chow mein') || name.includes('pad thai')
+  ) {
+    return 'a wok';
+  }
+
+  // Deep / heavy pan for frying (kadai-style).
+  if (
+    has('fried', 'deep-fried', 'tempura', 'crispy') ||
+    name.includes('samosa') || name.includes('falafel') || name.includes('pakora') ||
+    name.includes('bhature') || name.includes('fries') || name.includes('spring roll')
+  ) {
+    return 'a deep, heavy-bottomed pan for frying (a kadai works well)';
+  }
+
+  // Pot / saucepan — soups, stews, boiled rice/pasta, lentils.
+  if (
+    has('soup', 'broth', 'stew', 'ramen') ||
+    name.includes('soup') || name.includes('risotto') || name.includes('biryani') ||
+    name.includes('pasta') || name.includes('dal') || name.includes('curry') && cats.includes('thai')
+  ) {
+    return 'a pot or large saucepan';
+  }
+
+  // Indian curries / gravies — kadai or a wide deep pan.
+  if (has('curry') || cats.includes('indian')) {
+    return 'a kadai or a wide, deep pan';
+  }
+
+  // Default.
+  return 'a frying pan or skillet';
+}

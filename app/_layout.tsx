@@ -5,13 +5,14 @@
 //  BUG-169: needsConsent reads from userStore.profile.consent_given (DB truth).
 //  BUG-173: profile select lists explicit columns.
 //  BUG-174: clearProfile/clearUserId/clearAccessToken race fix.
-//  ONBOARDING: pre-auth onboarding gate (screens 1–4) before auth.
+//  ONBOARDING: post-auth onboarding gate (screens 1–4) after sign-in.
 //  PREFS FLUSH: onboarding dietary prefs written to profiles.dietary_needs
-//               after the first profile load post-login.
-//  ONBOARDING5: post-consent paywall onboarding gate (screen 5).
-//               Shown once after consent; sets ONBOARDING5_KEY when dismissed.
+//               directly during onboarding (user is authenticated at that point).
+//  ONBOARDING5: paywall (screen 5) SKIPPED — RevenueCat not yet configured.
+//               New users get a free 10-session plan via handle_new_user trigger.
+//               Re-enable by adding a gate here once RevenueCat is set up.
 //  NAME CACHE: user_metadata.full_name cached to AsyncStorage on every SIGNED_IN
-//              so onboarding-paywall can greet the user by name immediately.
+//              so screens can greet the user by name immediately.
 
 import React, { useEffect, useRef, useState } from 'react';
 import { View, ActivityIndicator, StyleSheet, Platform } from 'react-native';
@@ -22,7 +23,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../src/services/supabase';
 import { useUserStore } from '../src/stores/userStore';
 import { ONBOARDING_KEY, ONBOARDING_PREFS_KEY, buildDietaryString } from './onboarding';
-import { ONBOARDING5_KEY, USER_NAME_KEY } from './onboarding-paywall';
+import { USER_NAME_KEY } from './onboarding-paywall';
 import type { OnboardingPrefs } from './onboarding';
 import type { Session } from '@supabase/supabase-js';
 import type { UserProfile } from '../src/types';
@@ -90,12 +91,16 @@ export default function RootLayout() {
     setUserId, clearUserId,
     setEmail, clearEmail,
     updateProfile,
+    setOnboardingComplete,
   } = useUserStore();
+
+  // Reactive reads so the route guard re-evaluates the moment these change
+  // (onboarding completing, or the profile finishing its async load).
+  const onboardingComplete = useUserStore(s => s.onboardingComplete);
+  const profile            = useUserStore(s => s.profile);
 
   const [session,          setSession]          = useState<Session | null | undefined>(undefined);
   const [bootstrapped,     setBootstrapped]      = useState(false);
-  const [onboardingDone,   setOnboardingDone]    = useState<boolean | undefined>(undefined);
-  const [onboarding5Done,  setOnboarding5Done]   = useState<boolean | undefined>(undefined);
 
   const rcInitialisedRef = useRef(false);
 
@@ -109,17 +114,15 @@ export default function RootLayout() {
       console.warn('RevenueCat: API key missing');
     }
 
-    // 2. Bootstrap: read session + both onboarding flags in parallel
+    // 2. Bootstrap: read session + onboarding flag in parallel
     Promise.all([
       supabase.auth.getSession(),
       AsyncStorage.getItem(ONBOARDING_KEY),
-      AsyncStorage.getItem(ONBOARDING5_KEY),
-    ]).then(([{ data: { session: s } }, onboardingVal, onboarding5Val]) => {
+    ]).then(([{ data: { session: s } }, onboardingVal]) => {
       setSession(s);
       if (s?.access_token) setAccessToken(s.access_token);
       if (s?.user?.id)     setUserId(s.user.id);
-      setOnboardingDone(onboardingVal   === '1');
-      setOnboarding5Done(onboarding5Val === '1');
+      setOnboardingComplete(onboardingVal === '1');
       setBootstrapped(true);
     });
 
@@ -142,11 +145,16 @@ export default function RootLayout() {
 
           if (PROFILE_FETCH_EVENTS.has(event)) {
             const fetchingForUserId = s.user.id;
-            const { data: profile } = await supabase
+            const { data: profile, error: profileError } = await supabase
               .from('profiles')
               .select(PROFILE_COLUMNS)
               .eq('id', fetchingForUserId)
               .single();
+
+            if (profileError) {
+              console.warn('[layout] profile fetch failed:', profileError.message);
+              useUserStore.getState().setProfileError(profileError.message);
+            }
 
             const currentUserId = useUserStore.getState().userId;
             if (profile && currentUserId === fetchingForUserId) {
@@ -192,52 +200,40 @@ export default function RootLayout() {
   useEffect(() => {
     if (!bootstrapped) return;
 
-    const inAuthGroup        = segments[0] === '(auth)';
-    const inAppGroup         = segments[0] === '(app)';
-    const inOnboarding       = segments[0] === 'onboarding';
-    const inOnboardingPaywall= segments[0] === 'onboarding-paywall';
+    const inAuthGroup  = segments[0] === '(auth)';
+    const inAppGroup   = segments[0] === '(app)';
+    const inOnboarding = segments[0] === 'onboarding';
 
-    // GATE 1 — Pre-auth onboarding (screens 1–4)
-    // Highest priority: show before auth on first install.
-    if (!onboardingDone) {
+    // GATE 1 — Auth. Sign in / sign up first (this is where name + email are collected).
+    if (!session) {
+      if (!inAuthGroup) router.replace('/(auth)/login');
+      return;
+    }
+
+    // GATE 2 — Onboarding (after sign-in, before consent).
+    if (!onboardingComplete) {
       if (!inOnboarding) router.replace('/onboarding');
       return;
     }
 
-    // GATE 2 — Auth
-    if (!session && !inAuthGroup) {
-      router.replace('/(auth)/login');
+    // GATE 3 — Consent. Reads consent from the DB profile (BUG-169).
+    if (!profile) {
+      // Profile still loading — this effect re-runs when `profile` updates.
+      return;
+    }
+    if (!profile.consent_given) {
+      // Consent lives in the (auth) group — don't redirect if already there.
+      if (!inAuthGroup) router.replace('/(auth)/consent');
       return;
     }
 
-    // GATE 3 — Post-auth routing (consent → paywall → app)
-    // Skip if already on the paywall onboarding screen (don't interrupt it).
-    if (session && !inAppGroup && !inOnboardingPaywall) {
-      // BUG-169: read consent from DB profile, not JWT metadata
-      const profile = useUserStore.getState().profile;
-
-      if (!profile) {
-        // Profile still loading — wait for setProfile() to re-trigger this effect
-        return;
-      }
-
-      if (!profile.consent_given) {
-        // Needs consent — stay in auth group; don't redirect if already there
-        if (!inAuthGroup) router.replace('/(auth)/consent');
-        return;
-      }
-
-      // GATE 4 — Post-consent paywall onboarding (screen 5)
-      // Shown once after consent is given, before the main app.
-      if (!onboarding5Done) {
-        router.replace('/onboarding-paywall');
-        return;
-      }
-
-      // All gates cleared → main app
-      router.replace('/(app)/');
-    }
-  }, [bootstrapped, session, segments, onboardingDone, onboarding5Done]);
+    // GATE 4 — All gates cleared → main app.
+    // NOTE: the onboarding paywall (screen 5) is intentionally skipped until
+    // RevenueCat is configured. New users already get a free 10-session plan,
+    // so they can cook immediately. Re-enable by routing to /onboarding-paywall
+    // here behind a flag once RevenueCat is set up.
+    if (!inAppGroup) router.replace('/(app)/');
+  }, [bootstrapped, session, segments, onboardingComplete, profile]);
 
   if (!bootstrapped) {
     return (

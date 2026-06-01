@@ -38,11 +38,11 @@ export async function logEvent(
     const profile = userStore.getState().profile;
     if (!profile?.analytics_enabled) return;
 
-    // BUG-29: strip session_id from metadata before inserting.
+    // BUG-29: strip session_id from payload before inserting.
     // session_id belongs in the dedicated column, not inside the JSON blob.
     // Keeping it in both caused analytics queries to return different counts
     // depending on whether they filtered on the column or the JSON field.
-    const { session_id: metaSessionId, ...cleanMetadata } = metadata;
+    const { session_id: metaSessionId, ...cleanPayload } = metadata;
 
     const sessionId =
       metaSessionId as string ??
@@ -52,7 +52,7 @@ export async function logEvent(
     await supabase.from('analytics_events').insert({
       session_id: sessionId,
       event_type: eventType,
-      metadata:   cleanMetadata,
+      payload:    cleanPayload,
     });
 
   } catch (err) {

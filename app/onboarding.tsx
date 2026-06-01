@@ -17,8 +17,9 @@ import {
   View, Text, StyleSheet, TouchableOpacity,
   Dimensions, SafeAreaView, ScrollView, TextInput,
 } from 'react-native';
-import { useRouter } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useUserStore } from '../src/stores/userStore';
+import { supabase } from '../src/services/supabase';
 
 // ─── Exported keys (also imported by _layout.tsx) ────────────────────────────
 export const ONBOARDING_KEY       = 'chefai_onboarding_v1';
@@ -45,7 +46,7 @@ export function buildDietaryString(p: OnboardingPrefs): string {
 
 const ORANGE        = '#f97316';
 const BG            = '#0f0f0f';
-const SCREENS_COUNT = 5; // total planned; screens 1–4 built
+const SCREENS_COUNT = 4; // screens 1–4; the old screen 5 (paywall) is skipped for now
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared: dot pagination
@@ -146,7 +147,7 @@ function Screen1({ onNext, onSkip }: { onNext(): void; onSkip(): void }) {
           <View style={s1.divLine} />
         </View>
 
-        {/* RIGHT — cooking / Solis */}
+        {/* RIGHT — cooking / ChefAI */}
         <View style={s1.rightCol}>
           <View style={StyleSheet.absoluteFill}>
             <View style={s1.foodBg} />
@@ -172,7 +173,7 @@ function Screen1({ onNext, onSkip }: { onNext(): void; onSkip(): void }) {
           <Text style={{ color: ORANGE }}>{"Cooking shouldn't\nbe stressful."}</Text>
         </Text>
         <Text style={s1.body}>
-          {'Solis guides you step-by-step in real time\nso homemade meals '}
+          {'ChefAI guides you step-by-step in real time\nso homemade meals '}
           <Text style={{ color: ORANGE }}>actually</Text>
           {' turn out amazing.'}
         </Text>
@@ -262,7 +263,7 @@ function Screen2({ onNext, onSkip }: { onNext(): void; onSkip(): void }) {
           <Text style={{ color: '#fff' }}>{'No more guessing.\n'}</Text>
           <Text style={{ color: ORANGE }}>Just perfect results.</Text>
         </Text>
-        <Text style={s2.sub}>{"Unlike recipes or videos, Solis adapts\nto what's happening in your kitchen."}</Text>
+        <Text style={s2.sub}>{"Unlike recipes or videos, ChefAI adapts\nto what's happening in your kitchen."}</Text>
         <View style={s2.compare}>
           <View style={s2.col}>
             <View style={s2.oldPill}><Text style={s2.oldPillText}>THE OLD WAY</Text></View>
@@ -428,7 +429,7 @@ function Screen3({ onNext, onSkip }: { onNext(): void; onSkip(): void }) {
             <Text style={{ color: ORANGE }}>I guide you.</Text>
           </Text>
           <Text style={s3.sub}>
-            Solis watches your cooking and gives{'\n'}real-time verbal guidance when it matters.
+            ChefAI watches your cooking and gives{'\n'}real-time verbal guidance when it matters.
           </Text>
         </View>
 
@@ -653,7 +654,7 @@ function Screen4({ onNext, onSkip }: { onNext(prefs: OnboardingPrefs): void; onS
               <Text style={{ color: ORANGE }}>personal.</Text>
             </Text>
             <Text style={s4.sub}>
-              {'Tell us about your preferences so\nSolis can cook the right way for you.'}
+              {'Tell us about your preferences so\nChefAI can cook the right way for you.'}
             </Text>
           </View>
           {/* Pasta food visual */}
@@ -778,25 +779,39 @@ const s4 = StyleSheet.create({
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function Onboarding() {
-  const router  = useRouter();
   const [screen, setScreen] = useState(0);
 
   const finish = useCallback(async () => {
     await AsyncStorage.setItem(ONBOARDING_KEY, '1');
-    router.replace('/(auth)/login');
-  }, [router]);
+    // Reactive flag — the route guard in _layout.tsx advances to consent → app.
+    // (No manual navigation here, so there's no stale-flag redirect race.)
+    useUserStore.getState().setOnboardingComplete(true);
+  }, []);
 
   const next = useCallback(() => {
     if (screen < 3) setScreen(s => s + 1);
     else finish();
   }, [screen, finish]);
 
-  // Screen 4 passes back the user's prefs before advancing
+  // Screen 4 passes back the user's prefs before advancing.
+  // Onboarding now runs AFTER sign-in, so the user is authenticated here — write
+  // dietary_needs straight to the profile instead of stashing it in AsyncStorage.
   const handleScreen4Next = useCallback(async (prefs: OnboardingPrefs) => {
     const dietaryString = buildDietaryString(prefs);
     if (dietaryString) {
-      // Store for flush into user_profiles.dietary_needs after login
-      await AsyncStorage.setItem(ONBOARDING_PREFS_KEY, JSON.stringify(prefs));
+      try {
+        const uid = useUserStore.getState().userId;
+        if (uid) {
+          await supabase
+            .from('profiles')
+            .update({ dietary_needs: dietaryString })
+            .eq('id', uid);
+        }
+        // Update the store too — queues if the profile hasn't loaded yet.
+        useUserStore.getState().updateProfile({ dietary_needs: dietaryString });
+      } catch (err) {
+        console.warn('[onboarding] failed to save dietary prefs:', err);
+      }
     }
     await finish();
   }, [finish]);
