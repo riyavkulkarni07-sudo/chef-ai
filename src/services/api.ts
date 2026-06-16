@@ -11,43 +11,53 @@
 //  BUG-36/37/38/39/40: all previous fixes preserved.
 
 const SUPABASE_URL    = process.env.EXPO_PUBLIC_SUPABASE_URL;
-// LATENCY-FIX: was 8s — 12s covers Supabase cold-start (4-6s) + GPT-4o p95
-const CALL_TIMEOUT_MS  = 12_000;
-// LATENCY-FIX: was 15s — cold start already happened on first attempt
+// LATENCY-FIX: was 55s — 8s matches GPT-4o p95 latency for cooking context.
+// Kept as the EMERGENCY timeout: emergency triggers must fail fast so the app
+// can fall back to the local reflex line instead of waiting on the network.
+const CALL_TIMEOUT_MS  = 8_000;
+// LATENCY-FIX: was 15s — cold start already happened on first attempt.
 const RETRY_TIMEOUT_MS = 4_000;
+
+// P0-3: on real kitchen Wi-Fi an 8s ceiling silently drops normal guidance
+// calls mid-cook. Non-emergency triggers get a relaxed window (first attempt /
+// retry) so a slow-but-alive response completes instead of being aborted.
+// Emergency triggers deliberately keep the tight values above. Purely additive.
+const CALL_TIMEOUT_LONG_MS  = 15_000;
+const RETRY_TIMEOUT_LONG_MS = 8_000;
+
+// session_start generates the full structured recipe plan via Sonnet (non-
+// streamed, up to 3000 tokens), which routinely runs 15-25s once edge-function
+// cold start is added. It gets its own generous window so it isn't aborted
+// mid-generation. This is the reliability net; prefetching the plan during dish
+// setup is what actually makes startup feel instant.
+const SESSION_START_TIMEOUT_MS = 30_000;
+
+// P0-3: pick the timeout for a trigger. Emergency stays fast; everything else
+// gets the relaxed window. `isRetry` selects the (shorter) retry value.
+function timeoutForTrigger(triggerType: unknown, isRetry: boolean): number {
+  if (triggerType === 'emergency') return isRetry ? RETRY_TIMEOUT_MS : CALL_TIMEOUT_MS;
+  if (triggerType === 'session_start') return SESSION_START_TIMEOUT_MS;
+  return isRetry ? RETRY_TIMEOUT_LONG_MS : CALL_TIMEOUT_LONG_MS;
+}
 
 // ─── Sentence splitter ────────────────────────────────────────────────────────
 // Splits accumulated text into complete sentences for streaming TTS.
 // Returns [completeSentences, remainder] so the caller can keep accumulating.
 
-// FIX-7: protect known abbreviations before splitting on periods so that
-// "Add 1 tbsp. oil" doesn't get cut into "Add 1 tbsp." + "oil".
-// Placeholder swap: replace abbrev periods with a rare Unicode char, split,
-// then restore. This is invisible to TTS which reads the final string.
-const ABBREV_PATTERN = /\b(approx|tbsp|tsp|oz|lbs?|mins?|hrs?|temp|no|vs|etc|fig|dept|est|avg|max|min|vol|wt|qty)\./gi;
-const ABBREV_PLACEHOLDER = '\u2060'; // word-joiner — zero-width, ignored by TTS
-// Module-level restore regex — avoids creating a new RegExp on every call/match
-const ABBREV_RESTORE_RE = new RegExp(ABBREV_PLACEHOLDER, 'g');
-
 function extractSentences(text: string): [string[], string] {
-  // Protect abbreviation periods before splitting
-  const protected_ = text.replace(ABBREV_PATTERN, (m) => m.slice(0, -1) + ABBREV_PLACEHOLDER);
-
   const sentences: string[] = [];
+  // Match sentence-ending punctuation followed by space or end of string
   const pattern = /[^.!?]+[.!?]+(?:\s|$)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
-  while ((match = pattern.exec(protected_)) !== null) {
-    // Restore abbreviation periods and trim
-    const sentence = match[0].replace(ABBREV_RESTORE_RE, '.').trim();
-    if (sentence.length > 3) sentences.push(sentence);
+  while ((match = pattern.exec(text)) !== null) {
+    const sentence = match[0].trim();
+    if (sentence.length > 3) sentences.push(sentence); // skip noise like "..."
     lastIndex = match.index + match[0].length;
   }
 
-  // Restore placeholder in remainder too
-  const remainder = protected_.slice(lastIndex).replace(ABBREV_RESTORE_RE, '.');
-  return [sentences, remainder];
+  return [sentences, text.slice(lastIndex)];
 }
 
 // ─── Stream parser (non-streaming path, unchanged) ────────────────────────────
@@ -135,14 +145,19 @@ async function parseStreamingWithCallback(
   const reader    = response.body.getReader();
   const decoder   = new TextDecoder();
   let buffer      = '';
-  let accumulated = '';       // full response text (for JSON parse / __meta detection)
-  // FIX-6: track count of sentences already fired (not a boolean) so that
-  // multi-sentence responses don't re-fire sentence[1..N] on every subsequent delta.
-  let sentencesFired = 0;
-  // __meta: if the edge function sends a final SSE event with __meta: true,
-  // use that as the authoritative parsed response (server has already run
-  // safetyFilter + enforceWordLimit + trigger logging on it).
-  let metaResponse: Record<string, unknown> | null = null;
+  let accumulated = '';       // full response text (for JSON parse at end)
+  let textBuffer  = '';       // partial sentence accumulator for TTS
+  // BUG-15 FIX: track how many complete sentences from the "response" field we
+  // have already fired. extractSentences() re-parses the whole response string
+  // on every delta, so without this counter each already-spoken sentence would
+  // be re-fired on subsequent deltas (duplicate TTS) once SSE is enabled.
+  let firedSentenceCount = 0;
+  // STREAM (hybrid): when the edge function uses the clean SSE protocol it sends
+  // a single {"type":"final","payload":{...}} event carrying the authoritative,
+  // server-finalised structured response. We capture it here and return it in
+  // preference to re-parsing the raw text, so the caller always gets the payload
+  // that went through the server's safety filter / word-limit / caching path.
+  let finalPayload: Record<string, unknown> | null = null;
 
   try {
     while (true) {
@@ -164,13 +179,19 @@ async function parseStreamingWithCallback(
           let parsed: any;
           try { parsed = JSON.parse(raw); } catch { continue; }
 
-          // __meta detection FIRST — this event has no delta field so it must
-          // be checked before the `if (!delta) continue` guard below.
-          // The edge function sends this as the final SSE event after the stream
-          // closes, containing the full server-filtered parsed JSON.
-          if (parsed.__meta === true) {
-            const { __meta: _, ...rest } = parsed;
-            metaResponse = rest as Record<string, unknown>;
+          // STREAM (hybrid): clean protocol from the chef-ai edge function.
+          //   {"type":"sentence","text":"..."} → speak it now (already
+          //                                       safety-filtered server-side)
+          //   {"type":"final","payload":{...}} → authoritative structured result
+          // Handled first; if neither matches we fall through to the raw-delta
+          // parsing below (kept as a fallback for a raw model SSE passthrough).
+          if (parsed && parsed.type === 'sentence' && typeof parsed.text === 'string') {
+            const s = parsed.text.trim();
+            if (s) onSentence(s);
+            continue;
+          }
+          if (parsed && parsed.type === 'final' && parsed.payload && typeof parsed.payload === 'object') {
+            finalPayload = parsed.payload as Record<string, unknown>;
             continue;
           }
 
@@ -195,17 +216,22 @@ async function parseStreamingWithCallback(
 
           if (!delta) continue;
           accumulated += delta;
+          textBuffer  += delta;
 
-          // FIX-6: fire only new sentences (by index) so multi-sentence responses
-          // don't re-fire sentence[1..N] on every subsequent delta.
+          // Extract complete sentences and fire TTS callback
+          // Only fire on the "response" field content, not JSON boilerplate.
+          // We detect we're inside the response string by looking for
+          // the "response": " prefix in the accumulated text.
           const responseMatch = accumulated.match(/"response"\s*:\s*"((?:[^"\\]|\\.)*)"/);
           if (responseMatch) {
             const responseText = responseMatch[1].replace(/\\n/g, '\n').replace(/\\"/g, '"');
-            const [sentences] = extractSentences(responseText);
-            for (let i = sentencesFired; i < sentences.length; i++) {
+            const [sentences, remainder] = extractSentences(responseText);
+            // BUG-15 FIX: fire only sentences past the ones already fired.
+            for (let i = firedSentenceCount; i < sentences.length; i++) {
               onSentence(sentences[i]);
             }
-            sentencesFired = sentences.length;
+            firedSentenceCount = sentences.length;
+            textBuffer = remainder;
           }
         }
       }
@@ -214,9 +240,8 @@ async function parseStreamingWithCallback(
     reader.releaseLock();
   }
 
-  // Prefer the __meta response (server-filtered, server-word-limited) over
-  // trying to JSON.parse the accumulated raw stream text.
-  if (metaResponse) return metaResponse;
+  // STREAM (hybrid): prefer the server's authoritative final payload.
+  if (finalPayload) return finalPayload;
 
   if (!accumulated) return null;
   const cleaned = accumulated.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
@@ -250,18 +275,27 @@ export async function callChefAI(
 // onSentence fires as each sentence arrives — TTS starts immediately.
 // Returns full parsed response for state updates (same shape as callChefAI).
 //
-// BUG-1 FIX: The edge function currently returns plain JSON, not SSE.
-// callChefAIStreaming now detects Content-Type:
-//   - application/json  → parse directly, fire onSentence on the response text,
-//                         return the parsed object. No sentence-split needed.
-//   - text/event-stream → true streaming path (future edge function upgrade).
-// This means streaming degrades gracefully today and will auto-upgrade when
-// the edge function adds SSE support without any client-side code change.
+// Detects Content-Type and handles both transports:
+//   - text/event-stream → real SSE from the edge function. Sentences arrive as
+//                         {type:"sentence"} events (TTS starts while the model is
+//                         still generating); the authoritative structured result
+//                         arrives as a single {type:"final"} event. See
+//                         parseStreamingWithCallback.
+//   - application/json  → non-streaming reply (e.g. the Claude fallback path, or
+//                         any trigger the server chose not to stream). Parsed
+//                         directly; onSentence still fires per sentence so TTS
+//                         pipelines and cooking-session marks the call "streamed".
+// Either way the caller gets the same object shape, so the transport is
+// transparent to cooking-session.
 
 export async function callChefAIStreaming(
   payload: Record<string, unknown>,
   sessionToken: string,
   onSentence: (sentence: string) => void,
+  // P0-3: optional — fired when the first attempt times out / drops and we are
+  // about to retry, so the UI can show a visible "reconnecting…" state instead
+  // of going silent mid-cook. Optional, so every existing caller is unchanged.
+  onReconnecting?: () => void,
 ): Promise<Record<string, unknown> | null> {
   if (!SUPABASE_URL) {
     console.error('[api] callChefAIStreaming: EXPO_PUBLIC_SUPABASE_URL is not set');
@@ -272,11 +306,13 @@ export async function callChefAIStreaming(
     return null;
   }
 
+  // P0-3: relaxed timeout for non-emergency triggers (emergency stays fast).
+  const streamTimeoutMs = timeoutForTrigger(payload.trigger_type, false);
   const controller = new AbortController();
   const timeout    = setTimeout(() => {
     controller.abort();
-    console.error(`[api] callChefAIStreaming: timed out after ${CALL_TIMEOUT_MS / 1000}s (trigger: ${payload.trigger_type})`);
-  }, CALL_TIMEOUT_MS);
+    console.error(`[api] callChefAIStreaming: timed out after ${streamTimeoutMs / 1000}s (trigger: ${payload.trigger_type})`);
+  }, streamTimeoutMs);
 
   try {
     const res = await fetch(`${SUPABASE_URL}/functions/v1/chef-ai`, {
@@ -292,30 +328,13 @@ export async function callChefAIStreaming(
     clearTimeout(timeout);
 
     if (!res.ok) {
-      // FIX: on 5xx, retry once via the non-streaming path (same as callChefAI).
-      // Previously returned null immediately — a cold-start 500 silently dropped
-      // the trigger with no retry. Fire onSentence on the fallback response so
-      // cooking-session still marks the call as "streamed" and skips TTS.
-      if (res.status >= 500) {
-        console.warn(`[api] callChefAIStreaming: HTTP ${res.status} — retrying without streaming (trigger: ${payload.trigger_type})`);
-        const fallback = await attemptCall(payload, sessionToken, true);
-        if (fallback) {
-          const responseText = (fallback?.response as string) ?? '';
-          if (responseText && responseText.length > 4 &&
-              !responseText.startsWith('{') && !responseText.startsWith('"')) {
-            onSentence(responseText);
-          }
-        }
-        return fallback;
-      }
       console.error(`[api] callChefAIStreaming: HTTP ${res.status} for trigger: ${payload.trigger_type}`);
       return null;
     }
 
-    // BUG-1 FIX: Check Content-Type before assuming SSE.
-    // Edge function currently returns application/json — handle it directly.
-    // When the edge function is upgraded to return text/event-stream, the
-    // streaming path below will be used automatically.
+    // Detect transport. The edge function streams realtime GPT triggers as
+    // text/event-stream; the Claude fallback and any non-streamed trigger still
+    // come back as application/json, which we handle inline below.
     const contentType = res.headers.get('content-type') ?? '';
     if (contentType.includes('application/json')) {
       // Plain JSON response — parse it, fire onSentence on the response text,
@@ -323,9 +342,24 @@ export async function callChefAIStreaming(
       // onSentence so cooking-session marks the call as "streamed".
       const parsed = await res.json() as Record<string, unknown>;
       const responseText = (parsed?.response as string) ?? '';
+      // STREAM-1 (improved): the edge function returns the full JSON in one shot,
+      // so there is no network-level streaming to ride. But TTS audio is generated
+      // per speak() call and synthesis time scales with text length — so firing
+      // onSentence once per sentence lets the FIRST sentence's audio generate and
+      // begin playing while later sentences are still being synthesised, instead
+      // of waiting on a single large synthesis for the whole paragraph. Falls back
+      // to firing the whole string when no sentence boundary is found, preserving
+      // the prior behaviour for short / punctuation-less replies (never drop a line).
       if (responseText && responseText.length > 4 &&
           !responseText.startsWith('{') && !responseText.startsWith('"')) {
-        onSentence(responseText);
+        const [sentences, remainder] = extractSentences(responseText);
+        if (sentences.length === 0) {
+          onSentence(responseText);
+        } else {
+          for (const sentence of sentences) onSentence(sentence);
+          const tail = remainder.trim();
+          if (tail.length > 4) onSentence(tail);
+        }
       }
       return parsed;
     }
@@ -335,11 +369,17 @@ export async function callChefAIStreaming(
 
   } catch (err: any) {
     clearTimeout(timeout);
+    // P0-3: a timeout (AbortError) used to return null here — a silent drop that
+    // stalled the session on flaky Wi-Fi. Now it behaves like any other transient
+    // failure: surface a "reconnecting…" state and retry once over the
+    // non-streaming path. attemptCall does NOT take onSentence, so the retry
+    // cannot double-speak; cooking-session handles the returned payload as usual.
     if (err.name === 'AbortError') {
-      console.error('[api] callChefAIStreaming: timed out');
-      return null;
+      console.warn('[api] callChefAIStreaming: timed out — reconnecting and retrying once');
+    } else {
+      console.warn('[api] callChefAIStreaming: network error, reconnecting and retrying once:', err.message);
     }
-    console.warn('[api] callChefAIStreaming: network error, falling back to non-streaming:', err.message);
+    onReconnecting?.();
     return attemptCall(payload, sessionToken, true);
   }
 }
@@ -352,7 +392,8 @@ async function attemptCall(
   isRetry: boolean,
 ): Promise<Record<string, unknown> | null> {
   const controller = new AbortController();
-  const timeoutMs  = isRetry ? RETRY_TIMEOUT_MS : CALL_TIMEOUT_MS;
+  // P0-3: emergency stays fast; non-emergency triggers get the relaxed window.
+  const timeoutMs  = timeoutForTrigger(payload.trigger_type, isRetry);
 
   const timeout = setTimeout(() => {
     controller.abort();

@@ -107,7 +107,7 @@ export default function PaywallScreen() {
         Alert.alert(
           'Welcome to Solis!',
           'Your subscription is active. Start cooking.',
-          [{ text: "Let's go", onPress: () => router.replace('/(app)/') }]
+          [{ text: "Let's go", onPress: () => router.replace('/(app)/' as any) }]
         );
       } else {
         // Purchase succeeded in RevenueCat but webhook is still delayed
@@ -115,7 +115,7 @@ export default function PaywallScreen() {
         Alert.alert(
           'Purchase successful!',
           'Your subscription is being activated — it will be ready in a moment.',
-          [{ text: 'OK', onPress: () => router.replace('/(app)/') }]
+          [{ text: 'OK', onPress: () => router.replace('/(app)/' as any) }]
         );
       }
     } catch (err: any) {
@@ -136,7 +136,7 @@ export default function PaywallScreen() {
       if (hasActive) {
         await refreshSubscriptionFromDB();
         Alert.alert('Restored!', 'Your subscription has been restored.', [
-          { text: 'Continue', onPress: () => router.replace('/(app)/') },
+          { text: 'Continue', onPress: () => router.replace('/(app)/' as any) },
         ]);
       } else {
         Alert.alert('No active subscription found', 'Purchase a plan to continue.');

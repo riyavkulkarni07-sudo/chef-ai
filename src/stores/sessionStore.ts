@@ -75,11 +75,10 @@ interface SessionState {
   currentStepIndex:          number;
   servings:                  number;
   substitutionNote:          string | null;
-  // Equipment selected by user on dish-ingredients screen.
-  // Stored here so cooking-session and CookingStateEngine can read it.
-  // Cleared on session end so it doesn't bleed into the next cook.
-  equipment:                 string[];
-  isInStandby:               boolean;
+  // COOKWARE: the cookware the user explicitly selected on the dish-ingredients
+  // screen (e.g. 'Wok', 'Kadai', 'Frying pan'). null = user didn't pick, fall
+  // back to dish-inferred cookware. Sent to the AI so guidance matches reality.
+  selectedCookware:          string | null;
 
   setSubscription:             (sub: SubscriptionState) => void;
   setSessionsAvailable:        (available: boolean) => void;
@@ -107,10 +106,7 @@ interface SessionState {
 
   setServings:                 (n: number) => void;
   setSubstitutionNote:         (note: string | null) => void;
-  setEquipment:                (equipment: string[]) => void;
-
-  enterStandby:                () => void;
-  exitStandby:                 () => void;
+  setSelectedCookware:         (cookware: string | null) => void;  // COOKWARE
 
   resetSession:                () => void;
 }
@@ -143,10 +139,9 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
   sessionId:                null,
   recipeSteps:              [],
   currentStepIndex:         0,
-  isInStandby:              false,
   servings:                 MIN_SERVINGS,
   substitutionNote:         null,
-  equipment:                [],
+  selectedCookware:         null,  // COOKWARE
 
   // ── Subscription ────────────────────────────────────────────────────────────
 
@@ -215,11 +210,8 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     sessionId,
     recipeSteps:      [],
     currentStepIndex: 0,
-    isInStandby:      false,
     // BUG-62: substitutionNote cleared — previous cook's sub doesn't bleed in
     substitutionNote: null,
-    // equipment is intentionally NOT cleared here — it was set just before
-    // startSession fires (in dish-ingredients) and must survive into the session.
   }),
 
   endSession: () => set({
@@ -227,10 +219,9 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     sessionId:                null,
     recipeSteps:              [],
     currentStepIndex:         0,
-    isInStandby:              false,
     customRecipe:             null,
     substitutionNote:         null,
-    equipment:                [],
+    selectedCookware:         null,  // COOKWARE
     prefetchedIngredients:    null,
     ingredientsPrefetchState: 'idle',
     ingredientRequestId:      null,
@@ -249,13 +240,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
   setServings: (n) => set({ servings: Math.max(MIN_SERVINGS, Math.min(MAX_SERVINGS, n)) }),
 
   setSubstitutionNote: (note) => set({ substitutionNote: note }),
-
-  setEquipment: (equipment) => set({ equipment }),
-
-  // ── Standby ──────────────────────────────────────────────────────────────────
-
-  enterStandby: () => set({ isInStandby: true }),
-  exitStandby:  () => set({ isInStandby: false }),
+  setSelectedCookware: (cookware) => set({ selectedCookware: cookware }),  // COOKWARE
 
   // ── Full reset ───────────────────────────────────────────────────────────────
 
@@ -267,15 +252,14 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     sessionId:                null,
     recipeSteps:              [],
     currentStepIndex:         0,
-    isInStandby:              false,
     customRecipe:             null,
     substitutionNote:         null,
-    equipment:                [],
     prefetchedIngredients:    null,
     ingredientsPrefetchState: 'idle',
     ingredientRequestId:      null,
     activePrefetchVariantId:  null,
     // BUG-63: clear selected dish too
     selectedVariant:          null,
+    selectedCookware:         null,  // COOKWARE
   }),
 }));

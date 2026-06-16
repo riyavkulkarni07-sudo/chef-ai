@@ -9,6 +9,17 @@
 //  BUG-76: stability counts tick *presence* not signal *sum* — prevents >1.0 values.
 //  BUG-98: tick() now accepts frameData as second arg — fusion engine owns the frame.
 //  ARCH-K: resetForSession() exposed — ShimmerDetector/EdgeDetector done flags reset.
+//
+// MERGE (v10 fixes grafted onto the rich Version-1 base):
+//  BUG-5: risk level now aggregates ANY risk signal per tick (cross-signal),
+//         instead of requiring N ticks of a single risk-signal type.
+//  BUG-4: phase selection is now MOST-FREQUENT-wins, tie-broken by priority
+//         risk > searing > simmering > sauteing > heating (was first-in-fixed-order).
+//  BUG-6: one-shot-driven phases (heating/simmering/searing) confirm on 1 tick;
+//         continuously-emitting phases (sauteing/risk) still need 2 ticks.
+//  NOTE: signal_readings / intensityBuffer / trend / signalHistoryBuffer are
+//        PRESERVED from Version 1 — they are the contextual signals that let the
+//        AI reason about trajectory ("steam rapidly increasing → reduce heat").
 
 export type CookingPhase =
   | 'idle'
@@ -38,7 +49,7 @@ export type RiskLevel = 'low' | 'medium' | 'high';
 export interface SignalReading {
   intensity:  number;  // 0.0-1.0, normalized per detector
   trend:      'rapidly_increasing' | 'increasing' | 'stable' | 'decreasing' | 'rapidly_decreasing';
-  delta_60s:  number;  // intensity change over last ~6 ticks (≈5.4s at 900ms)
+  delta_5s:   number;  // intensity change over last ~6 ticks (≈5.4s at 900ms)
 }
 
 export interface CookingState {
@@ -99,7 +110,7 @@ export class CookingStateFusionEngine {
   // SIGNAL-HISTORY-1: snapshot buffer for temporal continuity.
   // Stores a compact snapshot of signal_readings every ~10s (every 11th tick
   // at 900ms = 9.9s). Last 6 snapshots = ~60s of detector history.
-  // Gives GPT a trajectory ("was 0.06 two minutes ago, now 0.71") rather than
+  // Gives GPT a trajectory ("was 0.06 about a minute ago, now 0.71") rather than
   // just the current moment. Sent to CookingStateEngine via getSignalHistory().
   private signalHistoryBuffer: Array<{ t_s: number; readings: Record<string, { i: number; tr: string }> }> = [];
   private signalHistoryTickCount = 0;
@@ -180,7 +191,8 @@ export class CookingStateFusionEngine {
       if (this.intensityBuffer.length > 6) this.intensityBuffer.shift();
 
       for (const [key, current] of intensities) {
-        // Compare against oldest reading in buffer for ~60s delta
+        // Compare against oldest reading in buffer for the ~5s delta
+        // (intensityBuffer holds 6 ticks ≈ 5.4s at the 900ms tick interval).
         const oldest = this.intensityBuffer[0]?.get(key) ?? current;
         const delta  = current - oldest;
         let trend: SignalReading['trend'] = 'stable';
@@ -193,7 +205,7 @@ export class CookingStateFusionEngine {
           signal_readings[key] = {
             intensity: Math.round(current * 1000) / 1000,
             trend,
-            delta_60s: Math.round(delta * 1000) / 1000,
+            delta_5s: Math.round(delta * 1000) / 1000,
           };
         }
       }
@@ -209,7 +221,7 @@ export class CookingStateFusionEngine {
           readings: {},
         };
         for (const [k, v] of Object.entries(signal_readings)) {
-          // Compact format: only intensity + trend (delta_60s redundant in history)
+          // Compact format: only intensity + trend (delta_5s redundant in history)
           snapshot.readings[k] = { i: v.intensity, tr: v.trend };
         }
         this.signalHistoryBuffer.push(snapshot);
@@ -220,46 +232,71 @@ export class CookingStateFusionEngine {
     // BUG-73: was >= 2, now >= 1 — first real signal fires immediately
     if (this.window.length < 1) return;
 
-    // Count each signal across the window
-    const counts = new Map<CookingSignal, number>();
+    // ── Risk level ────────────────────────────────────────────────────────
+    // BUG-5 FIX (merged from v10): count the TOTAL number of ticks in the
+    // window that contained ANY risk signal, rather than checking each risk
+    // signal type independently. Previously a window with 2× dark_region +
+    // 2× smoke_detected left both per-type counts at 2 and stayed 'low', even
+    // though 4 of 5 ticks were risky. We now aggregate across risk-signal types
+    // per tick. The 3 / 5 thresholds are preserved intentionally (do NOT lower):
+    // at 1/2 a single dark warmup frame produced medium risk and ~2 frames
+    // escalated to emergency.
+    let riskTicks = 0;
     for (const tickSignals of this.window) {
-      for (const sig of tickSignals) {
-        counts.set(sig, (counts.get(sig) ?? 0) + 1);
+      for (const sig of RISK_SIGNALS) {
+        if (tickSignals.has(sig)) { riskTicks++; break; }
       }
     }
-
-    // ── Risk level ────────────────────────────────────────────────────────
     let riskLevel: RiskLevel = 'low';
-    for (const sig of RISK_SIGNALS) {
-      const count = counts.get(sig) ?? 0;
-      // BUG-75: RISK_HIGH_TICKS is now a separate named constant
-      if (count >= RISK_HIGH_TICKS)     { riskLevel = 'high';   break; }
-      if (count >= RISK_CONFIRM_TICKS)  { riskLevel = 'medium'; break; }
-    }
+    if (riskTicks >= RISK_HIGH_TICKS)         riskLevel = 'high';
+    else if (riskTicks >= RISK_CONFIRM_TICKS) riskLevel = 'medium';
 
     // ── Phase ─────────────────────────────────────────────────────────────
-    let detectedPhase: CookingPhase = 'idle';
-    let phaseTicks    = 0;
-
-    const phaseOrder: CookingPhase[] = [
-      'risk', 'heating', 'sauteing', 'simmering', 'searing',
+    // BUG-4 FIX (merged from v10): pick the MOST-FREQUENT non-idle phase across
+    // the window, breaking ties by the documented priority order
+    //   risk > searing > simmering > sauteing > heating.
+    // The previous implementation walked a fixed order and returned the FIRST
+    // phase to reach the confirm threshold, so 4 ticks of searing + 2 of
+    // sauteing wrongly reported sauteing.
+    //
+    // BUG-6 FIX (merged from v10): heating / simmering / searing are driven by
+    // one-shot detectors (oil_shimmer, steam_detected, edge_crust, colour_change)
+    // that fire once and rarely occupy 2 ticks — under a flat PHASE_CONFIRM_TICKS
+    // = 2 they were effectively unreachable. We require 2 ticks only for the
+    // continuously-emitting phases (sauteing from motion, risk from dark_region)
+    // and allow 1 tick to confirm the one-shot-driven phases.
+    const PHASE_PRIORITY: CookingPhase[] = [
+      'risk', 'searing', 'simmering', 'sauteing', 'heating',
     ];
+    const phaseConfirmTicks = (phase: CookingPhase): number => {
+      if (phase === 'sauteing' || phase === 'risk') return PHASE_CONFIRM_TICKS;
+      return 1;
+    };
 
-    for (const phase of phaseOrder) {
+    // Count ticks-for-phase for every candidate phase.
+    const phaseTickCounts = new Map<CookingPhase, number>();
+    for (const phase of PHASE_PRIORITY) {
       const phaseSignals = Object.entries(SIGNAL_PHASE)
         .filter(([, p]) => p === phase)
         .map(([s]) => s as CookingSignal);
-
       // BUG-76: count TICKS that had at least one signal for this phase,
       // not the SUM of signals. Prevents stability > 1.0.
       const ticksForPhase = this.window.filter(tickSet =>
         phaseSignals.some(sig => tickSet.has(sig))
       ).length;
+      if (ticksForPhase >= phaseConfirmTicks(phase)) {
+        phaseTickCounts.set(phase, ticksForPhase);
+      }
+    }
 
-      if (ticksForPhase >= PHASE_CONFIRM_TICKS) {
+    let detectedPhase: CookingPhase = 'idle';
+    let phaseTicks    = 0;
+    // Most-frequent wins; ties broken by PHASE_PRIORITY order (risk first).
+    for (const phase of PHASE_PRIORITY) {
+      const ticks = phaseTickCounts.get(phase) ?? 0;
+      if (ticks > phaseTicks) {
         detectedPhase = phase;
-        phaseTicks    = ticksForPhase;
-        break;
+        phaseTicks    = ticks;
       }
     }
 

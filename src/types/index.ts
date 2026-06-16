@@ -5,8 +5,6 @@
 //  BUG-18: visual_prompt typed as string | null — it's semantically empty
 //          when request_visual is false. Consumers now get a compile-time
 //          warning if they use it without a null check.
-//  BUG-19: user_state now uses PresenceState union directly — no duplicate
-//          definition that could drift out of sync with PresenceDetector.
 //  BUG-20: RecipeStep.id remains optional but consumers are documented to
 //          use index as fallback — the AI doesn't yet return stable IDs.
 //  BUG-21: Dish optional fields given defaults in the catalog, not typed
@@ -18,10 +16,8 @@
 //          undefined would conflate "not asked for" with "missing field".
 
 // ─── Presence ─────────────────────────────────────────────────────────────────
+// Presence detection was removed; no PresenceState type is needed.
 
-// Defined here so both PresenceDetector and ChefAIResponse share one definition.
-// BUG-19: ChefAIResponse.user_state was a duplicate inline union.
-export type PresenceState = 'active' | 'occupied' | 'gone';
 
 // ─── Recipe ───────────────────────────────────────────────────────────────────
 
@@ -34,6 +30,12 @@ export interface RecipeStep {
   duration_seconds:     number | null;
   is_high_risk:         boolean;
   warning_text:         string | null;
+  // monitoring_risk: how CLOSELY this step needs watching because the food can
+  // change/spoil fast — a separate axis from is_high_risk (physical safety).
+  // e.g. sautéing garlic is high-monitoring but low-safety; raw meat is the
+  // reverse. Drives idle-pulse cadence (high→10s, medium→45s, low→90s).
+  // Optional + defaulted so older/cached recipes without it still work.
+  monitoring_risk?:     'high' | 'medium' | 'low';
   has_ingredient_entry: boolean;
   next_ingredient:      string | null;
   visual_cue:           string | null;
@@ -56,8 +58,6 @@ export interface ChefAIResponse {
   current_step_ready:     boolean;
   entry_confirmed:        boolean;
   mistake_detected:       'wrong_order' | 'skipped' | 'excess' | null;
-  // BUG-19: uses shared PresenceState type — no duplicate union
-  user_state:             PresenceState;
   oil_risk:               'none' | 'monitor' | 'warning' | 'emergency';
   visibility_confidence:  'low' | 'medium' | 'high' | null;
   pan_detected:           string | null;

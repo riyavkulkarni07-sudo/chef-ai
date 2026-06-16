@@ -199,7 +199,7 @@ export default function DishVariantsScreen() {
   } = useSessionStore();
 
   const [selectedId, setSelectedId] = useState<string | null>(
-    selectedVariant?.dishId === dish?.id ? selectedVariant.variantId : null
+    selectedVariant && selectedVariant.dishId === dish?.id ? selectedVariant.variantId : null
   );
   const prefetchController = useRef<AbortController | null>(null);
 

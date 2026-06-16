@@ -15,6 +15,9 @@ import {
   TextInput, Switch, Alert, ActivityIndicator,
 } from 'react-native';
 import { useRouter } from 'expo-router';
+import * as Sharing from 'expo-sharing';
+import * as FileSystem from 'expo-file-system';
+import { sessionLogger } from '../../src/engine/SessionLogger';
 import { supabase } from '../../src/services/supabase';
 import { useUserStore } from '../../src/stores/userStore';
 import { useSessionStore } from '../../src/stores/sessionStore';
@@ -112,6 +115,38 @@ export default function SettingsScreen() {
     await supabase.auth.signOut();
   }, []);
 
+  // Diagnostics: one-tap export of the most recent session trace (what the
+  // detectors saw / what the AI said). Flushes the in-memory trace to a JSON
+  // file and opens the share sheet so it can be emailed/saved without a cable.
+  // Falls back to the newest existing trace file if nothing is in memory.
+  const handleShareTrace = useCallback(async () => {
+    try {
+      let path = await sessionLogger.flushToFile();
+      if (!path) {
+        const dir = (FileSystem as any).documentDirectory;
+        if (dir) {
+          const names  = await FileSystem.readDirectoryAsync(dir);
+          const tsOf   = (n: string) => { const m = n.match(/-(\d+)\.json$/); return m ? Number(m[1]) : 0; };
+          const traces = names
+            .filter(n => n.startsWith('solis-trace-') && n.endsWith('.json'))
+            .sort((a, b) => tsOf(a) - tsOf(b));
+          if (traces.length) path = `${dir}${traces[traces.length - 1]}`;
+        }
+      }
+      if (!path) {
+        Alert.alert('No diagnostics yet', 'Cook a session first, then come back here to share its trace.');
+        return;
+      }
+      if (!(await Sharing.isAvailableAsync())) {
+        Alert.alert('Sharing unavailable', `Trace saved on device at:\n${path}`);
+        return;
+      }
+      await Sharing.shareAsync(path, { mimeType: 'application/json', dialogTitle: 'Share Solis session trace' });
+    } catch (err) {
+      Alert.alert('Could not share diagnostics', String(err));
+    }
+  }, []);
+
   const sessionsLeft = subscription
     ? subscription.sessions_limit - subscription.sessions_used
     : 0;
@@ -152,10 +187,10 @@ export default function SettingsScreen() {
         )}
       </View>
 
-      {/* ChefAI voice */}
+      {/* Solis voice */}
       <View style={styles.section}>
-        <Text style={styles.sectionTitle}>ChefAI voice</Text>
-        <Text style={styles.sectionHint}>How much should ChefAI talk during cooking?</Text>
+        <Text style={styles.sectionTitle}>Solis voice</Text>
+        <Text style={styles.sectionHint}>How much should Solis talk during cooking?</Text>
         <View style={styles.optionGroup}>
           {(['quiet', 'balanced', 'chatty'] as const).map(level => (
             <TouchableOpacity
@@ -195,7 +230,7 @@ export default function SettingsScreen() {
       {/* Alert sensitivity */}
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>Alert sensitivity</Text>
-        <Text style={styles.sectionHint}>How quickly ChefAI warns you about potential issues</Text>
+        <Text style={styles.sectionHint}>How quickly Solis warns you about potential issues</Text>
         <View style={styles.optionGroup}>
           {(['low', 'normal', 'high'] as const).map(level => (
             <TouchableOpacity
@@ -228,7 +263,7 @@ export default function SettingsScreen() {
       {/* Cuisine preferences */}
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>Cuisine preferences</Text>
-        <Text style={styles.sectionHint}>ChefAI tailors guidance to your favourites</Text>
+        <Text style={styles.sectionHint}>Solis tailors guidance to your favourites</Text>
         <View style={styles.cuisineGrid}>
           {CUISINE_OPTIONS.map(cuisine => (
             <TouchableOpacity
@@ -261,7 +296,7 @@ export default function SettingsScreen() {
         <View style={styles.toggleRow}>
           <View style={styles.toggleInfo}>
             <Text style={styles.toggleLabel}>Anonymous analytics</Text>
-            <Text style={styles.toggleHint}>Helps us improve ChefAI. Session ID only — never your account.</Text>
+            <Text style={styles.toggleHint}>Helps us improve Solis. Session ID only — never your account.</Text>
           </View>
           <Switch
             value={analyticsEnabled}
@@ -269,6 +304,15 @@ export default function SettingsScreen() {
             trackColor={{ false: '#2a2a2a', true: '#4f46e5' }}
           />
         </View>
+      </View>
+
+      {/* Diagnostics — for testing/debugging the cooking session */}
+      <View style={styles.section}>
+        <Text style={styles.sectionTitle}>Diagnostics</Text>
+        <Text style={styles.sectionHint}>Share a trace of your last cooking session (what the detectors saw and what Solis said). Helps debug accuracy.</Text>
+        <TouchableOpacity style={styles.diagButton} onPress={handleShareTrace}>
+          <Text style={styles.diagButtonText}>Share last session trace</Text>
+        </TouchableOpacity>
       </View>
 
       <TouchableOpacity
@@ -294,7 +338,7 @@ export default function SettingsScreen() {
         <Text style={styles.deleteButtonText}>Delete all my data</Text>
       </TouchableOpacity>
 
-      <Text style={styles.version}>ChefAI v1.0.0</Text>
+      <Text style={styles.version}>Solis v1.0.0</Text>
 
     </ScrollView>
   );
@@ -337,6 +381,8 @@ const styles = StyleSheet.create({
   buttonDisabled: { opacity: 0.5 },
   signOutButton:  { paddingVertical: 14, alignItems: 'center', marginBottom: 8 },
   signOutText:    { color: '#60a5fa', fontSize: 15 },
+  diagButton:     { backgroundColor: '#1a1a1a', borderRadius: 10, paddingVertical: 13, alignItems: 'center', borderWidth: 1, borderColor: '#2a2a2a', marginTop: 8 },
+  diagButtonText: { color: '#9ca3af', fontSize: 14, fontWeight: '500' },
   deleteButton:   { paddingVertical: 14, alignItems: 'center' },
   deleteButtonText: { color: '#f87171', fontSize: 14 },
   version:        { textAlign: 'center', color: '#333', fontSize: 12, marginTop: 24 },

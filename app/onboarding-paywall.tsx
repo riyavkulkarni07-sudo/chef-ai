@@ -253,10 +253,10 @@ export default function OnboardingPaywall() {
         Alert.alert(
           'Purchase successful! 🎉',
           'Your subscription is being activated and will be ready in a moment.',
-          [{ text: "Let's Cook!", onPress: () => router.replace('/(app)/') }]
+          [{ text: "Let's Cook!", onPress: () => router.replace('/(app)/' as any) }]
         );
       } else {
-        router.replace('/(app)/');
+        router.replace('/(app)/' as any);
       }
     } catch (err: any) {
       if (!err.userCancelled) {

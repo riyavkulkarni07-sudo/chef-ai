@@ -10,10 +10,11 @@
 // Fixes applied:
 //  BUG-108: _camera param documented and removed from signature.
 //           FrameAnalyser owns all frame capture. Call-site updated.
-//  BUG-109: entryWatchInterval changed from 8000ms to 10_500ms.
-//           The ingredient_entry_check cooldown in TriggerEngine is 10_000ms.
-//           At 8000ms, every other poll was dropped (8s < 10s cooldown).
-//           10_500ms fires 500ms after cooldown expires — every check lands.
+//  BUG-109/BUG-20: entryWatchInterval must be > the ingredient_entry_check
+//           cooldown in TriggerEngine (currently 3_000ms) or polls get dropped.
+//           Current value is ENTRY_WATCH_INTERVAL_MS = 3_500ms, firing 500ms
+//           after the cooldown expires so every check lands. (Earlier revisions
+//           used 8_000ms then 10_500ms against a 10_000ms cooldown; both stale now.)
 //  BUG-110: warningTimer now captures currentStepId at startStep() time.
 //           If the step advances before the 30s warning fires, the callback
 //           checks whether the step is still current and skips if stale.
@@ -41,6 +42,9 @@ const ENTRY_HARD_CAP_MS       = 180_000;
 export class TimerEngine {
   private stepTimer:          ReturnType<typeof setTimeout>  | null = null;
   private warningTimer:       ReturnType<typeof setTimeout>  | null = null;
+  // Mid-cook reassurance ping for long waits (>2 min): fires once at the
+  // halfway point so the cook knows the app is still watching.
+  private midCheckTimer:      ReturnType<typeof setTimeout>  | null = null;
   private entryHardCap:       ReturnType<typeof setTimeout>  | null = null;
   private idleTimer:          ReturnType<typeof setInterval> | null = null;
   private entryWatchInterval: ReturnType<typeof setInterval> | null = null;
@@ -90,10 +94,14 @@ export class TimerEngine {
     step: RecipeStep,
     onSpeak: (text: string) => void,
   ): void {
-    // BUG-111: clear entry watch before starting step timer.
-    // If hard cap and onIngredientConfirmed race (user confirms at t=179s,
-    // hard cap fires at t=180s), only one of them should call startStepTimer.
-    // We clear entryWatchInterval here atomically.
+    // BUG-111 + L1: exactly one of {confirmation, hard-cap} may start the step
+    // timer. The hard cap already self-guards (it bails if the watch was cleared);
+    // this guards the REVERSE race — a confirmation arriving just AFTER the hard
+    // cap fired and already started the timer. We capture whether an entry watch
+    // was still active, clear it, and only start the step timer if it was — so a
+    // late confirmation (or a spurious one for a step with no entry watch, whose
+    // timer is already running) cannot start a second timer + duplicate idle pulse.
+    const wasWatching = this.entryWatchInterval !== null;
     if (this.entryWatchInterval) {
       clearInterval(this.entryWatchInterval);
       this.entryWatchInterval = null;
@@ -103,12 +111,15 @@ export class TimerEngine {
       clearTimeout(this.entryHardCap);
       this.entryHardCap = null;
     }
-    this.startStepTimer(step, onSpeak, this.currentStepIndex);
+    if (wasWatching) {
+      this.startStepTimer(step, onSpeak, this.currentStepIndex);
+    }
   }
 
   clearAll(): void {
     if (this.stepTimer)    { clearTimeout(this.stepTimer);       this.stepTimer    = null; }
     if (this.warningTimer) { clearTimeout(this.warningTimer);    this.warningTimer = null; }
+    if (this.midCheckTimer){ clearTimeout(this.midCheckTimer);   this.midCheckTimer = null; }
     if (this.entryHardCap) { clearTimeout(this.entryHardCap);   this.entryHardCap = null; }
     if (this.idleTimer)    { clearInterval(this.idleTimer);      this.idleTimer    = null; }
     if (this.entryWatchInterval) {
@@ -130,7 +141,10 @@ export class TimerEngine {
   ): void {
     this.frameAnalyser?.setEntryWatchMode(true);
 
-    // BUG-109: 10_500ms > 10_000ms cooldown — every poll hits TriggerEngine
+    // BUG-109/BUG-20: ENTRY_WATCH_INTERVAL_MS (3_500ms) > ingredient_entry_check
+    // cooldown (3_000ms), so every poll lands instead of being dropped. (The old
+    // comment here referenced 10_500ms, which was stale after the cooldown was
+    // tightened to 3_000ms.)
     this.entryWatchInterval = setInterval(async () => {
       if (!this.frameAnalyser) return;
       const frame = await this.frameAnalyser.captureFrame();
@@ -177,6 +191,23 @@ export class TimerEngine {
         }, (step.duration_seconds - 30) * 1000);
       }
 
+      // Mid-cook reassurance: for waits longer than 2 minutes, check in once at
+      // the halfway point so the cook knows the app is still watching. This is
+      // separate from the opening heads-up (spoken by announceStep) and the 30s
+      // warning above — together they give a beginning / middle / end rhythm.
+      // Stale-guarded like the other timers (skips if the step already advanced).
+      const dur = step.duration_seconds;
+      if (dur > 120) {
+        this.midCheckTimer = setTimeout(() => {
+          if (this.currentStepIndex !== stepIndex) {
+            console.log('[TimerEngine] midCheckTimer: step advanced, skipping stale reassurance');
+            return;
+          }
+          const remainingMin = Math.max(1, Math.round((dur / 2) / 60));
+          onSpeak(`Still going — about ${remainingMin} ${remainingMin === 1 ? 'minute' : 'minutes'} left. I'm keeping watch.`);
+        }, (dur / 2) * 1000);
+      }
+
       this.stepTimer = setTimeout(() => {
         // Guard: only enqueue if still on this step
         if (this.currentStepIndex !== stepIndex) {
@@ -192,11 +223,40 @@ export class TimerEngine {
       }, step.duration_seconds * 1000);
     }
 
-    // Idle pulse — high-risk steps pulse more frequently
-    const interval = step.is_high_risk ? 20_000 : 45_000;
+    // Idle-pulse cadence — context-aware so we stay responsive when it matters
+    // but don't burn model calls pinging a pot that won't change for 20 minutes.
+    //
+    // Rationale: each pulse is a model call (~$0.004-0.006). Cadence is driven by
+    // the step's monitoring_risk (how fast the food can change), which the model
+    // sets per step:
+    //   - monitoring_risk "high"   → 10s (searing, garlic, caramelizing, eggs…)
+    //   - monitoring_risk "medium" → 45s (veg sauté, pasta, rice absorption)
+    //   - monitoring_risk "low"    → 90s (simmering soups/curries, stocks, resting)
+    // The step timer, 30s warning, and mid-cook check still fire independently,
+    // so the cook is never left without contact even on the 90s cadence. Event
+    // triggers (browning, bubbling, motion, user speech) also still fire between
+    // pulses — this only sets the *idle floor*, not the only path to the model.
+    //
+    // FALLBACK: older/cached recipes generated before monitoring_risk existed
+    // won't have the field. For those we fall back to the previous heuristic so
+    // nothing regresses: physical high-risk steps pulse fast, long steps stretch,
+    // everything else uses the default.
+    let interval: number;
+    if (step.monitoring_risk === 'high') {
+      interval = 10_000;
+    } else if (step.monitoring_risk === 'medium') {
+      interval = 45_000;
+    } else if (step.monitoring_risk === 'low') {
+      interval = 90_000;
+    } else {
+      // monitoring_risk absent — legacy fallback (previous behaviour, unchanged)
+      const isLongStep = !step.is_high_risk
+        && typeof step.duration_seconds === 'number'
+        && step.duration_seconds >= 300;
+      interval = step.is_high_risk ? 10_000 : isLongStep ? 90_000 : 45_000;
+    }
 
     this.idleTimer = setInterval(() => {
-      if (this.triggerEngine.isStandby()) return;
       // Guard: only pulse for current step
       if (this.currentStepIndex !== stepIndex) return;
       this.triggerEngine.enqueueIdlePulse();

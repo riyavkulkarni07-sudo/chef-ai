@@ -34,11 +34,6 @@ const PRIVACY_POINTS = [
     body:  'Activated by "Hey Chef" wake word or mic button only. Maximum 10-second recordings. Audio discarded after transcription. Never stored.',
   },
   {
-    icon:  '👁️',
-    title: 'Presence detection',
-    body:  'On-device only. Detects motion, not people. No presence data ever sent to servers.',
-  },
-  {
     icon:  '🔒',
     title: 'Your data',
     body:  'We store your account email, cooking preferences, and subscription status. No data sold to third parties. No advertising.',
@@ -51,7 +46,7 @@ const PRIVACY_POINTS = [
   {
     icon:  '🔞',
     title: 'Age requirement',
-    body:  'ChefAI requires you to be 13 or older. No data is collected from children under 13.',
+    body:  'Solis requires you to be 13 or older. No data is collected from children under 13.',
   },
 ];
 
@@ -114,7 +109,7 @@ export default function ConsentScreen() {
         <View style={styles.header}>
           <Text style={styles.title}>Before we start</Text>
           <Text style={styles.subtitle}>
-            ChefAI uses your camera and microphone to guide you in real time.
+            Solis uses your camera and microphone to guide you in real time.
             Here is exactly what we do — and don't do — with your data.
           </Text>
         </View>
@@ -133,7 +128,7 @@ export default function ConsentScreen() {
         <View style={styles.policyNote}>
           <Text style={styles.policyNoteText}>
             Full privacy policy available at chefai.app/privacy. By continuing,
-            you confirm you have read and understood how ChefAI uses your data.
+            you confirm you have read and understood how Solis uses your data.
           </Text>
         </View>
 

@@ -68,6 +68,10 @@ export default function AppLayout() {
       {/* BUG-178: removed redundant animation prop — screenOptions default covers it */}
       <Stack.Screen name="dish-ingredients"  options={{ title: "What you'll need",  headerShown: true }} />
       <Stack.Screen
+        name="camera-setup"
+        options={{ title: 'Camera setup', headerShown: true }}
+      />
+      <Stack.Screen
         name="cooking-session"
         options={{
           title:          'Cooking',
@@ -76,19 +80,9 @@ export default function AppLayout() {
           animation:      'fade',
         }}
       />
-      <Stack.Screen
-        name="camera-setup"
-        options={{
-          title:          'Camera Setup',
-          headerShown:    false,
-          gestureEnabled: false,
-          animation:      'fade',
-        }}
-      />
       <Stack.Screen name="nutrition-summary" options={{ title: 'Session complete',  headerShown: true }} />
       <Stack.Screen name="paywall"           options={{ title: 'Solis Plans',      headerShown: true, presentation: 'modal' }} />
       <Stack.Screen name="settings"          options={{ title: 'Settings',          headerShown: true }} />
-      <Stack.Screen name="profile"           options={{ title: 'Profile',           headerShown: true }} />
     </Stack>
   );
 }

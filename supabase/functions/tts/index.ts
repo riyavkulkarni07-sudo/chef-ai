@@ -34,6 +34,23 @@ const SUPABASE_SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 // the user actually hearing anything.
 const supabaseAdmin = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 
+// SEC-FIX (RATE-1): per-user cap on this paid (OpenAI TTS) endpoint. Fail-open on
+// DB error so a transient hiccup never silences the AI during a real session.
+async function withinRateLimit(
+  userId: string, bucket: string, max: number, windowSeconds: number,
+): Promise<boolean> {
+  try {
+    const { data, error } = await supabaseAdmin.rpc('consume_rate_limit', {
+      p_user_id: userId, p_bucket: bucket, p_max: max, p_window_seconds: windowSeconds,
+    });
+    if (error) { console.warn(`[tts] rate_limit(${bucket}) failed (allowing):`, error.message); return true; }
+    return data !== false;
+  } catch (e) {
+    console.warn(`[tts] rate_limit(${bucket}) threw (allowing):`, e);
+    return true;
+  }
+}
+
 // BUG-163: OpenAI fetch timeout
 const OPENAI_TIMEOUT_MS = 10_000;
 
@@ -70,6 +87,14 @@ serve(async (req) => {
       authHeader.replace("Bearer ", "")
     );
     if (error || !user) return new Response("Unauthorized", { status: 401, headers: CORS });
+
+    // SEC-FIX (RATE-1): cap speech calls per user. 120/min is well above any real
+    // cooking cadence but stops a runaway loop on the paid endpoint.
+    if (!(await withinRateLimit(user.id, 'tts', 120, 60))) {
+      return new Response(JSON.stringify({ error: "rate_limited" }), {
+        status: 429, headers: { ...CORS, "Content-Type": "application/json" },
+      });
+    }
 
     const { text } = await req.json();
     if (!text || typeof text !== 'string') {

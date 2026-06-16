@@ -158,12 +158,12 @@ export default function RootLayout() {
 
             const currentUserId = useUserStore.getState().userId;
             if (profile && currentUserId === fetchingForUserId) {
-              setProfile(profile as UserProfile);
+              setProfile(profile as unknown as UserProfile);
 
               // PREFS FLUSH: push pending onboarding dietary prefs into DB
               const flushed = await flushOnboardingPrefs(
                 fetchingForUserId,
-                (profile as UserProfile).dietary_needs ?? '',
+                (profile as unknown as UserProfile).dietary_needs ?? '',
               );
               if (flushed) {
                 updateProfile({ dietary_needs: flushed });
@@ -202,7 +202,7 @@ export default function RootLayout() {
 
     const inAuthGroup  = segments[0] === '(auth)';
     const inAppGroup   = segments[0] === '(app)';
-    const inOnboarding = segments[0] === 'onboarding';
+    const inOnboarding = (segments[0] as string) === 'onboarding';
 
     // GATE 1 — Auth. Sign in / sign up first (this is where name + email are collected).
     if (!session) {
@@ -212,7 +212,7 @@ export default function RootLayout() {
 
     // GATE 2 — Onboarding (after sign-in, before consent).
     if (!onboardingComplete) {
-      if (!inOnboarding) router.replace('/onboarding');
+      if (!inOnboarding) router.replace('/onboarding' as any);
       return;
     }
 
@@ -232,7 +232,7 @@ export default function RootLayout() {
     // RevenueCat is configured. New users already get a free 10-session plan,
     // so they can cook immediately. Re-enable by routing to /onboarding-paywall
     // here behind a flag once RevenueCat is set up.
-    if (!inAppGroup) router.replace('/(app)/');
+    if (!inAppGroup) router.replace('/(app)/' as any);
   }, [bootstrapped, session, segments, onboardingComplete, profile]);
 
   if (!bootstrapped) {

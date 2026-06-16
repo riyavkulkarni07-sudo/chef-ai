@@ -98,6 +98,14 @@ export class TTSService {
   // can delete it if the 30s safety timeout fires before didJustFinish.
   private activeTempPath: string | null = null;
 
+  // B4 FIX: monotonic playback epoch. Incremented whenever playback is forcibly
+  // superseded (speakImmediate / speakEmergency / prepareForRecording). Any
+  // in-flight generate-then-play whose captured epoch no longer matches is
+  // discarded instead of played, so a queued streamed sentence whose TTS fetch
+  // was still in flight can never start playing OVER a higher-priority emergency
+  // (the bug that caused overlapping audio on the most critical messages).
+  private playEpoch = 0;
+
   private audioCache = new Map<string, ArrayBuffer>(); // LRU — insertion order
 
   // FIX-C3: fires true when audio starts, false when it ends
@@ -119,6 +127,7 @@ export class TTSService {
   }
 
   async prepareForRecording(): Promise<void> {
+    this.playEpoch++;   // B4: supersede any in-flight playback when mic takes over
     if (this.activeSound) {
       const s = this.activeSound; this.activeSound = null;
       await s.stopAsync().catch(() => {});
@@ -162,6 +171,31 @@ export class TTSService {
   }
 
   async speakImmediate(text: string): Promise<void> {
+    // BUG-3 FIX: speakImmediate is documented to "interrupt current playback".
+    // Previously it did not — it called playAudioBuffer/generateAndPlayImmediate
+    // without stopping the active sound first, causing overlapping audio and a
+    // leaked Audio.Sound whose stale status callback could null the new sound.
+    // Stop + unload the current sound and clear the queue first, mirroring
+    // speakEmergency(). Used by alert/warn and visual_recovery responses.
+    // B4 FIX: bump the epoch FIRST so any in-flight queued generate-then-play is
+    // invalidated and cannot start playing on top of this one.
+    const epoch = ++this.playEpoch;
+    if (this.activeSound) {
+      const s = this.activeSound; this.activeSound = null;
+      await s.stopAsync().catch(() => {});
+      await s.unloadAsync().catch(() => {});
+    }
+    if (this.activeTempPath) {
+      const p = this.activeTempPath; this.activeTempPath = null;
+      await FileSystem.deleteAsync(p, { idempotent: true }).catch(() => {});
+    }
+    this.queue     = [];
+    this.isPlaying = false;
+    this.onSpeakingChange?.(false);
+
+    // If another immediate/emergency superseded us during the awaits above, stop.
+    if (epoch !== this.playEpoch) return;
+
     const cached = this.audioCache.get(text);
     if (cached) {
       await this.playAudioBuffer(cached);
@@ -178,6 +212,7 @@ export class TTSService {
   }
 
   async speakEmergency(text: string): Promise<void> {
+    this.playEpoch++;   // B4: supersede any in-flight playback immediately
     if (this.activeSound) {
       const s = this.activeSound; this.activeSound = null;
       await s.stopAsync().catch(() => {});
@@ -218,14 +253,21 @@ export class TTSService {
   }
 
   private async generateAndPlay(text: string): Promise<void> {
+    const epoch = this.playEpoch;
     const audio = await this.generateAudio(text);
+    // B4: if a higher-priority speakImmediate/speakEmergency ran while this
+    // queued sentence's audio was being fetched, drop it — do not play over them.
+    if (epoch !== this.playEpoch) return;
     await this.playAudioBuffer(audio);
     this.triggerEngine?.notifySpoken();
   }
 
   private async generateAndPlayImmediate(text: string): Promise<void> {
+    const epoch = this.playEpoch;
     try {
       const audio = await this.generateAudio(text);
+      // B4: superseded by a newer immediate/emergency during the fetch — drop.
+      if (epoch !== this.playEpoch) return;
       await this.playAudioBuffer(audio);
       this.triggerEngine?.notifyAlertSpoken();
     } catch (err) {
@@ -255,6 +297,7 @@ export class TTSService {
   }
 
   private async doPlayBuffer(buffer: ArrayBuffer): Promise<void> {
+    const epoch  = this.playEpoch;
     const bytes  = new Uint8Array(buffer);
     const base64 = uint8ArrayToBase64(bytes);
 
@@ -265,6 +308,16 @@ export class TTSService {
     const dataUri = `data:audio/mp3;base64,${base64}`;
 
     const { sound } = await Audio.Sound.createAsync({ uri: dataUri }, { shouldPlay: true });
+
+    // B4: if playback was superseded while the sound was loading, discard it
+    // immediately instead of letting it play over (and orphan the reference of)
+    // the newer sound.
+    if (epoch !== this.playEpoch) {
+      await sound.stopAsync().catch(() => {});
+      await sound.unloadAsync().catch(() => {});
+      return;
+    }
+
     this.activeSound    = sound;
     this.activeTempPath = null; // no temp file — nothing to clean up
 

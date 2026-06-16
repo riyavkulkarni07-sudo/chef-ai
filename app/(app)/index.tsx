@@ -14,6 +14,8 @@ import { Image } from 'react-native';
 import { useUserStore } from '../../src/stores/userStore';
 import dishImages from '../../src/data/dishImages.json';
 import { useSessionStore } from '../../src/stores/sessionStore';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { USER_NAME_KEY } from '../onboarding-paywall';
 
 // ── Design tokens ─────────────────────────────────────────────────────────────
 const BG         = '#0E0F12';
@@ -333,9 +335,25 @@ export default function HomeScreen() {
 
   const [activeFilter, setActiveFilter] = useState<string | null>(null);
 
+  // Real first name (captured at signup, cached on every sign-in by _layout).
+  // Falls back to the email-derived name below if it isn't available.
+  const [firstName, setFirstName] = useState<string | null>(null);
+  useEffect(() => {
+    AsyncStorage.getItem(USER_NAME_KEY)
+      .then(name => { if (name && name.trim()) setFirstName(name.trim()); })
+      .catch(() => {});
+  }, []);
+
   const hour = new Date().getHours();
   const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
-  const avatarLetter = email?.charAt(0)?.toUpperCase() ?? 'C';
+
+  // Prefer the real first name; otherwise derive a friendly name from the email.
+  const emailName = (() => {
+    const prefix = (email ?? '').split('@')[0];
+    return prefix ? prefix.charAt(0).toUpperCase() + prefix.slice(1) : 'Chef';
+  })();
+  const displayName  = firstName ?? emailName;
+  const avatarLetter = displayName.charAt(0)?.toUpperCase() ?? 'C';
 
   // Personalised featured list — reacts to the user's dietary + cuisine prefs.
   const featured = useMemo(
@@ -373,11 +391,7 @@ export default function HomeScreen() {
         {/* ── Header ── */}
         <View style={styles.header}>
           <View>
-            <Text style={styles.greeting}>{greeting}, {(() => {
-                const em = email ?? '';
-                const prefix = em.split('@')[0];
-                return prefix ? prefix.charAt(0).toUpperCase() + prefix.slice(1) : 'Chef';
-              })()}.</Text>
+            <Text style={styles.greeting}>{greeting}, {displayName}.</Text>
             <Text style={styles.greetingSub}>Ready to cook something amazing?</Text>
           </View>
           <View style={styles.avatarWrap}>

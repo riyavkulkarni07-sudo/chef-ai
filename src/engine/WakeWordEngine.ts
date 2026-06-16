@@ -10,15 +10,16 @@
 // Confirmed from model inspection:
 //   • melspectrogram: input [1, 1280 samples] → output [1, 1, 5, 32]
 //   • embedding:      input [1, 76, 32, 1]   → output [1, 1, 1, 96]
-//   • hey_chef:       input [1, 96]           → output [confidence]
+//   • hey_chef:       input [1, 16, 96]        → output [1, 1] (confidence)
 //
 // Pipeline per 80ms audio chunk:
 //   1. decode base64 PCM from LiveAudioStream → Float32 [-1, 1]
 //   2. accumulate until we have exactly 1280 samples
 //   3. run melspectrogram → 5 new frames
 //   4. shift 76-frame ring buffer, append 5 new frames
-//   5. once buffer full: run embedding → run classifier
-//   6. confidence ≥ 0.5 + 2s cooldown → fire onWakeWord callback
+//   5. once mel buffer full: run embedding → append to 16-embedding ring buffer
+//   6. once 16 embeddings buffered: run classifier on the [1, 16, 96] window
+//   7. confidence ≥ 0.5 + 2s cooldown → fire onWakeWord callback
 //
 // Mic handoff (avoids conflict with VoiceEngine):
 //   • Detection fires  → engine calls pause() (stops AudioRecord) FIRST,
@@ -29,8 +30,23 @@
 import { Asset } from 'expo-asset';
 import * as FileSystem from 'expo-file-system';
 import { Platform, AppState } from 'react-native';
-import { InferenceSession, Tensor } from 'onnxruntime-react-native';
-import AudioRecord from 'react-native-live-audio-stream';
+
+// ── Native module imports — may not be available in Expo Go or before a
+//    dev-client rebuild. Gracefully degrade to no-op if missing.
+let InferenceSession: any = null;
+let Tensor: any = null;
+let AudioRecord: any = null;
+let NATIVE_AVAILABLE = false;
+
+try {
+  const onnx = require('onnxruntime-react-native');
+  InferenceSession = onnx.InferenceSession;
+  Tensor = onnx.Tensor;
+  AudioRecord = require('react-native-live-audio-stream').default ?? require('react-native-live-audio-stream');
+  NATIVE_AVAILABLE = true;
+} catch (err) {
+  console.warn('[WakeWordEngine] native modules not available — wake word disabled:', (err as any)?.message);
+}
 
 // ── Pipeline constants (derived from model inspection) ────────────────────────
 const SAMPLE_RATE       = 16_000; // Hz — both models expect 16 kHz mono
@@ -38,15 +54,31 @@ const CHUNK_SAMPLES     = 1_280;  // 80 ms of audio at 16 kHz
 const MEL_FRAMES        = 76;     // embedding context window
 const MEL_BINS          = 32;     // frequency bins per frame
 const FRAMES_PER_CHUNK  = 5;      // 1280 samples → 5 mel frames (confirmed)
+const EMB_DIM           = 96;     // embedding model output dimension
+const EMB_WINDOW        = 16;     // classifier looks at the last 16 embeddings
 const THRESHOLD         = 0.5;    // confidence above which we trigger
 const COOLDOWN_MS       = 2_000;  // min gap between successive detections
+// BUG-FIX: bound on the serial inference backlog. ~32 chunks ≈ 2.5s of audio.
+// In normal operation inference (~tens of ms) easily keeps up with 80ms chunks,
+// so the queue stays near-empty; this only caps memory if the device stalls.
+const MAX_QUEUED_CHUNKS = 32;
 
 // ── Asset references — Metro bundles .onnx because metro.config.js adds the
-//    extension. Asset.loadAsync downloads to the local FS on first run and
-//    caches thereafter, so init is fast on subsequent launches.
-const MEL_MODULE = require('../../assets/models/melspectrogram.onnx');
-const EMB_MODULE = require('../../assets/models/embedding_model.onnx');
-const WW_MODULE  = require('../../assets/models/hey_chef.onnx');
+//    extension. Only require if native modules are available.
+let MEL_MODULE: number | null = null;
+let EMB_MODULE: number | null = null;
+let WW_MODULE: number | null = null;
+
+if (NATIVE_AVAILABLE) {
+  try {
+    MEL_MODULE = require('../../assets/models/melspectrogram.onnx');
+    EMB_MODULE = require('../../assets/models/embedding_model.onnx');
+    WW_MODULE  = require('../../assets/models/hey_chef.onnx');
+  } catch (err) {
+    console.warn('[WakeWordEngine] ONNX model assets not found — wake word disabled');
+    // Models missing is non-fatal; start() will bail out
+  }
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -72,17 +104,33 @@ async function loadModelBytes(assetModule: number): Promise<Uint8Array> {
 
 export class WakeWordEngine {
   // ONNX sessions — null until init() completes.
-  private melSession: InferenceSession | null = null;
-  private embSession: InferenceSession | null = null;
-  private wwSession:  InferenceSession | null = null;
+  // InferenceSession is a runtime value loaded from the optional native module
+  // (see line ~35), not a TS type, so these are typed `any`.
+  private melSession: any = null;
+  private embSession: any = null;
+  private wwSession:  any = null;
 
   // Mel frame ring buffer: flat [MEL_FRAMES * MEL_BINS] = [76*32 = 2432] floats.
   // Layout: frame-major, i.e. index = frame * MEL_BINS + bin.
   private melBuffer    = new Float32Array(MEL_FRAMES * MEL_BINS);
   private framesLoaded = 0; // frames currently in buffer (ramps up to MEL_FRAMES)
 
+  // Embedding ring buffer: the hey_chef classifier expects a [1, 16, 96] window
+  // (the last EMB_WINDOW embeddings), NOT a single embedding. Flat layout:
+  // index = slot * EMB_DIM + dim, slot-major. Each new embedding is appended at
+  // the end after shifting the older ones left by one slot.
+  private embBuffer    = new Float32Array(EMB_WINDOW * EMB_DIM);
+  private embsLoaded   = 0; // embeddings currently in buffer (ramps to EMB_WINDOW)
+
   // PCM accumulation — AudioRecord callbacks don't align to CHUNK_SAMPLES.
   private pcmBuffer = new Float32Array(0);
+
+  // BUG-FIX: serial inference queue. openWakeWord requires CONTIGUOUS chunks in
+  // order; the previous code fired processChunk() fire-and-forget and dropped any
+  // chunk that arrived while inference was in flight, punching gaps in the
+  // 76-frame ring buffer. Chunks now queue and are processed strictly in order.
+  private chunkQueue: Float32Array[] = [];
+  private isDraining = false;
 
   private isRunning    = false;
   private isPaused     = false;  // true while VoiceEngine holds the mic
@@ -96,6 +144,10 @@ export class WakeWordEngine {
   // Loads all three ONNX models. Safe to call multiple times (no-op after first).
   async init(): Promise<void> {
     if (this.melSession) return;
+    if (!NATIVE_AVAILABLE || !MEL_MODULE || !EMB_MODULE || !WW_MODULE) {
+      console.warn('[WakeWordEngine] init skipped — native modules or models not available');
+      return;
+    }
 
     console.log('[WakeWordEngine] loading models…');
     const [melBytes, embBytes, wwBytes] = await Promise.all([
@@ -119,13 +171,20 @@ export class WakeWordEngine {
   // (releases the mic) before calling it so VoiceEngine can record immediately.
   async start(onWakeWord: () => void): Promise<void> {
     if (this.isRunning) return;
+    if (!NATIVE_AVAILABLE || !AudioRecord) {
+      console.warn('[WakeWordEngine] start skipped — native modules not available');
+      return;
+    }
     if (!this.melSession) await this.init();
+    if (!this.melSession) return; // init failed — bail out
 
     this.onWakeWordCb  = onWakeWord;
     this.isRunning     = true;
     this.isPaused      = false;
     this.framesLoaded  = 0;
+    this.embsLoaded    = 0;   // clear the embedding window on a fresh start
     this.pcmBuffer     = new Float32Array(0);
+    this.chunkQueue    = [];
     this.melBuffer.fill(0);
     this.lastTriggerMs = 0;
 
@@ -167,7 +226,8 @@ export class WakeWordEngine {
   pause(): void {
     if (!this.isRunning || this.isPaused) return;
     this.isPaused = true;
-    try { AudioRecord.stop(); } catch {}
+    this.chunkQueue = [];  // drop any audio queued before the mic was released
+    try { AudioRecord?.stop(); } catch {}
     console.log('[WakeWordEngine] paused — mic released for VoiceEngine');
   }
 
@@ -177,7 +237,8 @@ export class WakeWordEngine {
     if (!this.isRunning || !this.isPaused) return;
     this.isPaused  = false;
     this.pcmBuffer = new Float32Array(0); // discard stale PCM
-    try { AudioRecord.start(); } catch {}
+    this.chunkQueue = [];                 // and any stale queued chunks
+    try { AudioRecord?.start(); } catch {}
     console.log('[WakeWordEngine] resumed — listening again');
   }
 
@@ -186,8 +247,9 @@ export class WakeWordEngine {
     if (!this.isRunning) return;
     this.isRunning = false;
     this.isPaused  = false;
+    this.chunkQueue = [];
 
-    try { AudioRecord.stop(); } catch {}
+    try { AudioRecord?.stop(); } catch {}
 
     this.appStateSub?.remove();
     this.appStateSub  = null;
@@ -200,14 +262,15 @@ export class WakeWordEngine {
 
   private suspendForBackground(): void {
     if (!this.isPaused) {
-      try { AudioRecord.stop(); } catch {}
+      try { AudioRecord?.stop(); } catch {}
     }
   }
 
   private restoreFromBackground(): void {
     if (!this.isPaused) {
       this.pcmBuffer = new Float32Array(0);
-      try { AudioRecord.start(); } catch {}
+      this.chunkQueue = [];
+      try { AudioRecord?.start(); } catch {}
     }
   }
 
@@ -233,8 +296,32 @@ export class WakeWordEngine {
     while (this.pcmBuffer.length >= CHUNK_SAMPLES) {
       const chunk    = this.pcmBuffer.slice(0, CHUNK_SAMPLES);
       this.pcmBuffer = this.pcmBuffer.slice(CHUNK_SAMPLES);
-      // Fire-and-forget; processChunk guards overlap via isProcessing flag.
-      void this.processChunk(chunk);
+      this.chunkQueue.push(chunk);
+      // Bound the backlog. If we ever exceed it the device can't keep up; drop
+      // the OLDEST chunk to stay closest to real-time (recent audio matters most
+      // for wake-word). This is a safety cap, not the normal path.
+      if (this.chunkQueue.length > MAX_QUEUED_CHUNKS) {
+        this.chunkQueue.shift();
+        console.warn('[WakeWordEngine] inference backlog — dropped oldest chunk');
+      }
+    }
+    // Process the queue serially, in order. drainQueue self-guards re-entry.
+    void this.drainQueue();
+  }
+
+  // Drains queued PCM chunks through the ONNX pipeline ONE AT A TIME, in order,
+  // so the mel ring buffer stays contiguous. Only one drain loop runs at a time.
+  private async drainQueue(): Promise<void> {
+    if (this.isDraining) return;
+    this.isDraining = true;
+    try {
+      while (this.chunkQueue.length > 0) {
+        if (!this.isRunning || this.isPaused) break;  // abandon stale audio
+        const chunk = this.chunkQueue.shift()!;
+        await this.processChunk(chunk);
+      }
+    } finally {
+      this.isDraining = false;
     }
   }
 
@@ -270,12 +357,21 @@ export class WakeWordEngine {
       // Output: [1, 1, 1, 96]
       const embTensor = new Tensor('float32', this.melBuffer, [1, MEL_FRAMES, MEL_BINS, 1]);
       const embOut    = await this.embSession.run({ input_1: embTensor });
-      const embFlat   = (embOut['conv2d_19'].data as Float32Array).slice(0, 96);
+      const embFlat   = (embOut['conv2d_19'].data as Float32Array).slice(0, EMB_DIM);
+
+      // ── Step 3b: update embedding ring buffer ────────────────────────────
+      // Shift older embeddings left by one slot, append the new one at the end.
+      this.embBuffer.copyWithin(0, EMB_DIM);
+      this.embBuffer.set(embFlat, (EMB_WINDOW - 1) * EMB_DIM);
+      this.embsLoaded = Math.min(this.embsLoaded + 1, EMB_WINDOW);
+
+      // Don't classify until we have a full window of 16 embeddings.
+      if (this.embsLoaded < EMB_WINDOW) return;
 
       // ── Step 4: wake-word classifier ─────────────────────────────────────
-      // Input:  [1, 96]
-      // Output: [confidence]  (scalar per batch item)
-      const wwTensor    = new Tensor('float32', embFlat, [1, 96]);
+      // Input:  [1, 16, 96]  (batch, window, embedding-dim)
+      // Output: [1, 1]       (confidence)
+      const wwTensor    = new Tensor('float32', this.embBuffer, [1, EMB_WINDOW, EMB_DIM]);
       const wwOut       = await this.wwSession.run({ embedding: wwTensor });
       const confidence  = (wwOut['confidence'].data as Float32Array)[0];
 

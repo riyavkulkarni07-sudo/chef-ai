@@ -163,7 +163,7 @@ export default function DishSearchScreen() {
 
 const styles = StyleSheet.create({
   container:       { flex: 1, backgroundColor: '#0f0f0f' },
-  searchContainer: { padding: 16, paddingBottom: 8 },
+  searchContainer: { padding: 16, paddingBottom: 6 },
   searchInput:     { backgroundColor: '#161616', borderRadius: 12, borderWidth: 1, borderColor: '#222', padding: 14, color: '#fff', fontSize: 15 },
   categoryRow:     { flexGrow: 0, marginBottom: 8 },
   categoryContent: { paddingHorizontal: 16, gap: 8, flexDirection: 'row' },

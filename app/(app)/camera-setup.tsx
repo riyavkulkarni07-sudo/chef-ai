@@ -1,609 +1,132 @@
 // app/(app)/camera-setup.tsx
-// Camera positioning screen shown between dish-ingredients and cooking-session.
-//
-// Purpose: guide the user to position their phone correctly above the pan
-// before the session starts. Guarantees the first camera observation fires
-// correctly — the most impactful UX improvement in the app.
-//
-// Flow:
-//   dish-ingredients → camera-setup → cooking-session
-//
-// Detection:
-//   Captures a frame every 2s, sends to Anthropic vision with the dish name
-//   for context. Asks one binary question: is a pan/cooking surface visible?
-//   Auto-proceeds after 30s regardless so users are never blocked.
-//   Cost: ~$0.001 per check, ~$0.015 max per session setup.
-//
-// On proceed:
-//   Navigates to cooking-session with pan_confirmed param so the session
-//   knows the camera is already positioned and can trust early frames.
+// FEATURE #2: one-time camera-framing guidance shown before a user's first
+// cooking session. Solis perceives the pan through the camera, and most missed
+// detections come from poor framing (pan too small, partially out of frame, or
+// a shaky/dim shot). This screen sets expectations so the vision layer has a
+// fair chance. It is gated by an AsyncStorage flag set here on continue, and is
+// only routed to from dish-ingredients when that flag is absent — so it never
+// interrupts subsequent sessions or a resume-from-banner.
 
-import React, {
-  useCallback, useEffect, useRef, useState,
-} from 'react';
-import {
-  View, Text, StyleSheet, TouchableOpacity,
-  Animated, Easing, ActivityIndicator, Platform,
-} from 'react-native';
+import React, { useState, useCallback } from 'react';
+import { View, Text, StyleSheet, TouchableOpacity, ScrollView, ActivityIndicator } from 'react-native';
 import { useRouter } from 'expo-router';
-import { Camera, useCameraDevice, useCameraPermission } from 'react-native-vision-camera';
-import { useUserStore } from '../../src/stores/userStore';
-import { useSessionStore } from '../../src/stores/sessionStore';
-import { FrameAnalyser } from '../../src/engine/FrameAnalyser';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
-// ─── Constants ────────────────────────────────────────────────────────────────
+const BG     = '#0E0F12';
+const CARD   = 'rgba(255,255,255,0.03)';
+const ORANGE = '#FF8A3D';
+const TEXT   = '#F5F1EA';
+const DIM    = 'rgba(255,255,255,0.55)';
+const DIM3   = 'rgba(255,255,255,0.3)';
+const GREEN  = '#50C878';
+const RED    = '#E5564B';
 
-const BG        = '#0E0F12';
-const ORANGE    = '#FF8A3D';
-const WHITE     = '#F5F1EA';
-const DIM       = 'rgba(245,241,234,0.5)';
-const MUTED     = 'rgba(245,241,234,0.2)';
-const GREEN     = '#4ADE80';
-const GREEN_DIM = 'rgba(74,222,128,0.15)';
+export const CAMERA_SETUP_SEEN_KEY = 'chefai_camera_setup_seen';
 
-const SUPABASE_URL      = process.env.EXPO_PUBLIC_SUPABASE_URL;
-const DETECTION_INTERVAL_MS = 2000;  // check every 2 seconds
-const AUTO_PROCEED_MS       = 30000; // auto-proceed after 30s
+export default function CameraSetup() {
+  const router  = useRouter();
+  const insets  = useSafeAreaInsets();
+  const [going, setGoing] = useState(false);
 
-const TIPS = [
-  'Prop your phone against something stable',
-  'Angled down 45° works perfectly',
-  'Keep the pan roughly centred in frame',
-  'Overhead works too if stable',
-  'A phone stand or cookbook works great',
-];
-
-// ─── Types ────────────────────────────────────────────────────────────────────
-
-type DetectionState = 'scanning' | 'detected' | 'timeout';
-
-// ─── Main screen ──────────────────────────────────────────────────────────────
-
-export default function CameraSetupScreen() {
-  const router          = useRouter();
-  const { hasPermission } = useCameraPermission();
-  const device          = useCameraDevice('back');
-
-  const variant         = useSessionStore(s => s.selectedVariant);
-  const customRecipe    = useSessionStore(s => s.customRecipe);
-  const accessToken     = useUserStore(s => s.accessToken);
-
-  const dishLabel = variant?.label ?? customRecipe?.title ?? 'your dish';
-
-  const [detection,   setDetection]   = useState<DetectionState>('scanning');
-  const [checking,    setChecking]    = useState(false);
-  const [tipIndex,    setTipIndex]    = useState(0);
-  const [timeLeft,    setTimeLeft]    = useState(30);
-  const [canProceed,  setCanProceed]  = useState(false);
-
-  const detectedRef      = useRef(false);
-  const intervalRef      = useRef<ReturnType<typeof setInterval> | null>(null);
-  const countdownRef     = useRef<ReturnType<typeof setInterval> | null>(null);
-  const timeoutRef       = useRef<ReturnType<typeof setTimeout>  | null>(null);
-  const tipIntervalRef   = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  // ── Animations ─────────────────────────────────────────────────────────────
-
-  const scanAnim   = useRef(new Animated.Value(0)).current;
-  const pulseAnim  = useRef(new Animated.Value(1)).current;
-
-  useEffect(() => {
-    // Scan line sweeps up and down continuously while scanning
-    const sweep = Animated.loop(
-      Animated.sequence([
-        Animated.timing(scanAnim, { toValue: 1, duration: 1800, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
-        Animated.timing(scanAnim, { toValue: 0, duration: 1800, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
-      ])
-    );
-    sweep.start();
-    return () => sweep.stop();
-  }, [scanAnim]);
-
-  useEffect(() => {
-    if (detection !== 'detected') return;
-    // Border pulses when pan is detected
-    const pulse = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulseAnim, { toValue: 1.04, duration: 700, useNativeDriver: true }),
-        Animated.timing(pulseAnim, { toValue: 1,    duration: 700, useNativeDriver: true }),
-      ])
-    );
-    pulse.start();
-    return () => pulse.stop();
-  }, [detection, pulseAnim]);
-
-  // ── Vision detection ────────────────────────────────────────────────────────
-
-  const checkFrame = useCallback(async () => {
-    if (detectedRef.current || checking) return;
-    setChecking(true);
+  const onContinue = useCallback(async () => {
+    setGoing(true);
+    // Persist that the guidance was shown; best-effort — if it fails we simply
+    // show it again next time, which is harmless.
     try {
-      const frame = await FrameAnalyser.getInstance().captureFrame();
-      if (!frame) return;
-
-      if (!SUPABASE_URL || !accessToken) return;
-
-      // Single binary vision call — contextualised with dish name.
-      // We call the edge function rather than Anthropic directly so auth
-      // and API key management stays server-side.
-      const res = await fetch(`${SUPABASE_URL}/functions/v1/chef-ai`, {
-        method:  'POST',
-        headers: {
-          'Content-Type':  'application/json',
-          'Authorization': `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({
-          trigger_type:  'camera_setup_check',
-          frame_base64:  frame,
-          dish_label:    dishLabel,
-          stream:        false,
-        }),
-      });
-
-      if (!res.ok) return;
-      const data = await res.json();
-
-      if (data?.pan_visible === true && !detectedRef.current) {
-        detectedRef.current = true;
-        setDetection('detected');
-        setCanProceed(true);
-        clearAllTimers();
-      }
+      await AsyncStorage.setItem(CAMERA_SETUP_SEEN_KEY, '1');
     } catch {
-      // Silent fail — detection is best-effort, never blocks the user
-    } finally {
-      setChecking(false);
+      /* ignore — non-fatal */
     }
-  }, [checking, accessToken, dishLabel]);
-
-  // ── Timers ──────────────────────────────────────────────────────────────────
-
-  const clearAllTimers = useCallback(() => {
-    if (intervalRef.current)    { clearInterval(intervalRef.current);    intervalRef.current    = null; }
-    if (countdownRef.current)   { clearInterval(countdownRef.current);   countdownRef.current   = null; }
-    if (timeoutRef.current)     { clearTimeout(timeoutRef.current);      timeoutRef.current     = null; }
-  }, []);
-
-  useEffect(() => {
-    // Tip carousel
-    tipIntervalRef.current = setInterval(() => {
-      setTipIndex(i => (i + 1) % TIPS.length);
-    }, 4000);
-
-    // Countdown display
-    countdownRef.current = setInterval(() => {
-      setTimeLeft(t => Math.max(0, t - 1));
-    }, 1000);
-
-    // Detection polling
-    intervalRef.current = setInterval(() => {
-      void checkFrame();
-    }, DETECTION_INTERVAL_MS);
-
-    // Auto-proceed timeout
-    timeoutRef.current = setTimeout(() => {
-      if (!detectedRef.current) {
-        setDetection('timeout');
-        setCanProceed(true);
-        clearAllTimers();
-      }
-    }, AUTO_PROCEED_MS);
-
-    return () => {
-      clearAllTimers();
-      if (tipIntervalRef.current) clearInterval(tipIntervalRef.current);
-    };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // ── Navigation ──────────────────────────────────────────────────────────────
-
-  const handleProceed = useCallback(() => {
-    clearAllTimers();
-    router.replace({
-      pathname: '/(app)/cooking-session',
-      params:   { pan_confirmed: detection === 'detected' ? '1' : '0' },
-    });
-  }, [router, detection, clearAllTimers]);
-
-  // ── No permission / no device ───────────────────────────────────────────────
-
-  if (!hasPermission || !device) {
-    return (
-      <View style={styles.container}>
-        <View style={styles.fallbackCard}>
-          <Text style={styles.fallbackTitle}>Camera not available</Text>
-          <Text style={styles.fallbackSub}>
-            You can still cook — Solis guides you with voice.{'\n'}
-            Grant camera permission in Settings for visual guidance.
-          </Text>
-          <TouchableOpacity style={styles.proceedBtn} onPress={handleProceed} activeOpacity={0.85}>
-            <Text style={styles.proceedBtnText}>Start Cooking</Text>
-          </TouchableOpacity>
-        </View>
-      </View>
-    );
-  }
-
-  // ── Detection state content ─────────────────────────────────────────────────
-
-  const isDetected = detection === 'detected';
-  const isTimeout  = detection === 'timeout';
-  const isScanning = detection === 'scanning';
-
-  const borderColor = isDetected ? GREEN : isTimeout ? ORANGE : 'rgba(255,255,255,0.25)';
-
-  const statusTitle = isDetected
-    ? 'Pan detected — you\'re all set ✓'
-    : isTimeout
-    ? 'No pan detected — that\'s okay'
-    : 'Point the camera at your pan';
-
-  const statusSub = isDetected
-    ? 'Solis can see your cooking area. Keep this angle while you cook.'
-    : isTimeout
-    ? 'You can adjust the angle once cooking starts. Solis still guides you with voice.'
-    : `Position your phone 30–40 cm above the pan,\nangled down toward the hob.`;
+    // replace (not push) so Back from the session doesn't land on this screen.
+    router.replace('/(app)/cooking-session');
+  }, [router]);
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.root, { paddingTop: insets.top + 8 }]}>
+      <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
+        <Text style={styles.title}>Set up your shot</Text>
+        <Text style={styles.subtitle}>
+          Solis watches your pan through the camera. A clear, steady view lets it
+          catch things like browning or smoking early — here's the angle that works best.
+        </Text>
 
-      {/* ── Header ────────────────────────────────────────────────────────── */}
-      <View style={styles.header}>
-        <Text style={styles.headerEyebrow}>Setting up for</Text>
-        <Text style={styles.headerDish} numberOfLines={1}>{dishLabel}</Text>
-      </View>
-
-      {/* ── Camera preview with target overlay ────────────────────────────── */}
-      <View style={styles.cameraWrap}>
-        <Camera
-          style={StyleSheet.absoluteFill}
-          device={device}
-          isActive
-          photo
-        />
-
-        {/* Dark vignette corners to focus attention on center */}
-        <View style={styles.vignette} pointerEvents="none" />
-
-        {/* Target zone — dashed rectangle showing where pan should be */}
-        <Animated.View
-          style={[
-            styles.targetZone,
-            { borderColor },
-            isDetected && { transform: [{ scale: pulseAnim }] },
-          ]}
-          pointerEvents="none"
-        >
-          {/* Corner accents */}
-          {['tl','tr','bl','br'].map(corner => (
-            <View
-              key={corner}
-              style={[
-                styles.corner,
-                corner === 'tl' && styles.cornerTL,
-                corner === 'tr' && styles.cornerTR,
-                corner === 'bl' && styles.cornerBL,
-                corner === 'br' && styles.cornerBR,
-                { borderColor },
-              ]}
-            />
-          ))}
-
-          {/* Scan line — only while scanning */}
-          {isScanning && (
-            <Animated.View
-              style={[
-                styles.scanLine,
-                {
-                  transform: [{
-                    translateY: scanAnim.interpolate({
-                      inputRange:  [0, 1],
-                      outputRange: [0, 180],
-                    }),
-                  }],
-                },
-              ]}
-              pointerEvents="none"
-            />
-          )}
-
-          {/* Detection icon overlay */}
-          {isDetected && (
-            <View style={styles.detectedBadge}>
-              <Text style={styles.detectedBadgeText}>✓</Text>
-            </View>
-          )}
-
-          {/* Checking spinner */}
-          {checking && isScanning && (
-            <View style={styles.checkingSpinner}>
-              <ActivityIndicator size="small" color="rgba(255,255,255,0.6)" />
-            </View>
-          )}
-        </Animated.View>
-
-        {/* Countdown — only while scanning */}
-        {isScanning && (
-          <View style={styles.countdownBadge}>
-            <Text style={styles.countdownText}>{timeLeft}s</Text>
+        {/* Good framing */}
+        <View style={[styles.example, { borderColor: 'rgba(80,200,120,0.5)' }]}>
+          <View style={styles.exampleHeader}>
+            <Text style={[styles.badge, { color: GREEN }]}>✓  Good</Text>
+            <Text style={styles.exampleCaption}>Pan fills most of the frame</Text>
           </View>
-        )}
-      </View>
-
-      {/* ── Status card ───────────────────────────────────────────────────── */}
-      <View style={[
-        styles.statusCard,
-        isDetected && styles.statusCardGreen,
-        isTimeout  && styles.statusCardOrange,
-      ]}>
-        <Text style={[styles.statusTitle, isDetected && styles.statusTitleGreen]}>
-          {statusTitle}
-        </Text>
-        <Text style={styles.statusSub}>{statusSub}</Text>
-      </View>
-
-      {/* ── Tips carousel ─────────────────────────────────────────────────── */}
-      {isScanning && (
-        <View style={styles.tipWrap}>
-          <Text style={styles.tipIcon}>💡</Text>
-          <Text style={styles.tipText}>{TIPS[tipIndex]}</Text>
+          <View style={styles.frameBox}>
+            {/* a large pan nearly filling the frame */}
+            <View style={[styles.pan, { width: '78%', height: '78%', borderColor: GREEN }]} />
+          </View>
         </View>
-      )}
 
-      {/* ── Proceed button ────────────────────────────────────────────────── */}
-      <TouchableOpacity
-        style={[
-          styles.proceedBtn,
-          !canProceed && styles.proceedBtnDisabled,
-          isDetected && styles.proceedBtnGreen,
-        ]}
-        onPress={handleProceed}
-        disabled={!canProceed}
-        activeOpacity={0.85}
-      >
-        <Text style={[
-          styles.proceedBtnText,
-          isDetected && styles.proceedBtnTextGreen,
-        ]}>
-          {isScanning ? 'Detecting…' : 'Start Cooking →'}
-        </Text>
-      </TouchableOpacity>
+        {/* Bad framing */}
+        <View style={[styles.example, { borderColor: 'rgba(229,86,75,0.4)' }]}>
+          <View style={styles.exampleHeader}>
+            <Text style={[styles.badge, { color: RED }]}>✕  Avoid</Text>
+            <Text style={styles.exampleCaption}>Pan too small or cut off</Text>
+          </View>
+          <View style={styles.frameBox}>
+            {/* a small, off-center pan partly out of frame */}
+            <View style={[styles.pan, { width: '34%', height: '34%', borderColor: RED, marginLeft: '50%', marginTop: '8%' }]} />
+          </View>
+        </View>
 
-      {/* Skip link — always available */}
-      <TouchableOpacity onPress={handleProceed} style={styles.skipBtn} activeOpacity={0.6}>
-        <Text style={styles.skipText}>Skip setup</Text>
-      </TouchableOpacity>
+        {/* Tips */}
+        <View style={styles.tips}>
+          {[
+            'Prop your phone so the whole pan stays in view.',
+            'Get close enough that the pan fills most of the frame.',
+            'Cook somewhere well lit — Solis sees what you see.',
+            'Keep the phone steady; lean it against something if you can.',
+          ].map((tip, i) => (
+            <View key={i} style={styles.tipRow}>
+              <View style={styles.tipDot} />
+              <Text style={styles.tipText}>{tip}</Text>
+            </View>
+          ))}
+        </View>
 
+        <Text style={styles.note}>You can reposition any time during cooking.</Text>
+      </ScrollView>
+
+      <View style={[styles.ctaWrap, { paddingBottom: insets.bottom + 12 }]}>
+        <TouchableOpacity
+          style={[styles.ctaBtn, going && styles.ctaBtnOff]}
+          onPress={onContinue}
+          disabled={going}
+          activeOpacity={0.9}
+        >
+          {going
+            ? <ActivityIndicator size="small" color={BG} />
+            : <Text style={styles.ctaBtnText}>Start cooking</Text>}
+        </TouchableOpacity>
+      </View>
     </View>
   );
 }
 
-// ─── Styles ───────────────────────────────────────────────────────────────────
-
 const styles = StyleSheet.create({
-  container: {
-    flex:            1,
-    backgroundColor: BG,
-    paddingTop:      Platform.OS === 'ios' ? 60 : 40,
-    paddingHorizontal: 20,
-    paddingBottom:   40,
-  },
-
-  // Header
-  header: {
-    marginBottom: 16,
-  },
-  headerEyebrow: {
-    fontSize:      11,
-    color:         DIM,
-    textTransform: 'uppercase',
-    letterSpacing: 1,
-    marginBottom:  4,
-  },
-  headerDish: {
-    fontSize:   22,
-    fontWeight: '700',
-    color:      WHITE,
-    letterSpacing: -0.3,
-  },
-
-  // Camera
-  cameraWrap: {
-    height:          240,
-    borderRadius:    20,
-    overflow:        'hidden',
-    backgroundColor: '#111',
-    marginBottom:    16,
-    position:        'relative',
-  },
-  vignette: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'transparent',
-    shadowColor:     '#000',
-  },
-
-  // Target zone
-  targetZone: {
-    position:     'absolute',
-    top:          24,
-    left:         28,
-    right:        28,
-    bottom:       24,
-    borderWidth:  1.5,
-    borderStyle:  'dashed',
-    borderRadius: 12,
-  },
-
-  // Corner accents
-  corner: {
-    position:    'absolute',
-    width:       18,
-    height:      18,
-    borderWidth: 2.5,
-  },
-  cornerTL: { top: -1,  left: -1,  borderRightWidth: 0, borderBottomWidth: 0, borderTopLeftRadius: 4 },
-  cornerTR: { top: -1,  right: -1, borderLeftWidth: 0,  borderBottomWidth: 0, borderTopRightRadius: 4 },
-  cornerBL: { bottom: -1, left: -1,  borderRightWidth: 0, borderTopWidth: 0, borderBottomLeftRadius: 4 },
-  cornerBR: { bottom: -1, right: -1, borderLeftWidth: 0,  borderTopWidth: 0, borderBottomRightRadius: 4 },
-
-  // Scan line
-  scanLine: {
-    position:        'absolute',
-    left:            0,
-    right:           0,
-    height:          1.5,
-    backgroundColor: 'rgba(255,255,255,0.35)',
-  },
-
-  // Detection badge
-  detectedBadge: {
-    position:        'absolute',
-    top:             '50%',
-    left:            '50%',
-    marginTop:       -24,
-    marginLeft:      -24,
-    width:           48,
-    height:          48,
-    borderRadius:    24,
-    backgroundColor: GREEN_DIM,
-    borderWidth:     1.5,
-    borderColor:     GREEN,
-    alignItems:      'center',
-    justifyContent:  'center',
-  },
-  detectedBadgeText: {
-    fontSize:   22,
-    color:      GREEN,
-    fontWeight: '700',
-  },
-
-  // Checking spinner
-  checkingSpinner: {
-    position:  'absolute',
-    top:       8,
-    right:     8,
-    opacity:   0.7,
-  },
-
-  // Countdown
-  countdownBadge: {
-    position:          'absolute',
-    bottom:            10,
-    right:             14,
-    backgroundColor:   'rgba(0,0,0,0.5)',
-    borderRadius:      8,
-    paddingHorizontal: 8,
-    paddingVertical:   3,
-  },
-  countdownText: {
-    fontSize:   12,
-    color:      DIM,
-    fontWeight: '600',
-  },
-
-  // Status card
-  statusCard: {
-    backgroundColor: '#13151A',
-    borderRadius:    16,
-    borderWidth:     1,
-    borderColor:     '#1E2028',
-    padding:         18,
-    marginBottom:    12,
-  },
-  statusCardGreen: {
-    borderColor:     GREEN,
-    backgroundColor: GREEN_DIM,
-  },
-  statusCardOrange: {
-    borderColor:     'rgba(255,138,61,0.4)',
-    backgroundColor: 'rgba(255,138,61,0.08)',
-  },
-  statusTitle: {
-    fontSize:     15,
-    fontWeight:   '700',
-    color:        WHITE,
-    marginBottom: 6,
-  },
-  statusTitleGreen: {
-    color: GREEN,
-  },
-  statusSub: {
-    fontSize:   13,
-    color:      DIM,
-    lineHeight: 19,
-  },
-
-  // Tips
-  tipWrap: {
-    flexDirection:  'row',
-    alignItems:     'center',
-    gap:            8,
-    paddingHorizontal: 4,
-    marginBottom:   16,
-  },
-  tipIcon: {
-    fontSize: 14,
-  },
-  tipText: {
-    fontSize: 13,
-    color:    MUTED,
-    flex:     1,
-  },
-
-  // Proceed button
-  proceedBtn: {
-    backgroundColor: ORANGE,
-    borderRadius:    14,
-    paddingVertical: 16,
-    alignItems:      'center',
-    marginBottom:    12,
-  },
-  proceedBtnDisabled: {
-    backgroundColor: '#1E2028',
-  },
-  proceedBtnGreen: {
-    backgroundColor: GREEN,
-  },
-  proceedBtnText: {
-    fontSize:    15,
-    fontWeight:  '700',
-    color:       BG,
-    letterSpacing: 0.2,
-  },
-  proceedBtnTextGreen: {
-    color: '#0a1a0a',
-  },
-
-  // Skip
-  skipBtn: {
-    alignItems: 'center',
-    paddingVertical: 8,
-  },
-  skipText: {
-    fontSize: 13,
-    color:    MUTED,
-  },
-
-  // Fallback (no camera permission)
-  fallbackCard: {
-    flex:            1,
-    alignItems:      'center',
-    justifyContent:  'center',
-    padding:         32,
-  },
-  fallbackTitle: {
-    fontSize:     20,
-    fontWeight:   '700',
-    color:        WHITE,
-    marginBottom: 12,
-    textAlign:    'center',
-  },
-  fallbackSub: {
-    fontSize:     14,
-    color:        DIM,
-    textAlign:    'center',
-    lineHeight:   21,
-    marginBottom: 32,
-  },
+  root:           { flex: 1, backgroundColor: BG },
+  scroll:         { paddingHorizontal: 20, paddingBottom: 24 },
+  title:          { color: TEXT, fontSize: 26, fontWeight: '700', marginTop: 8 },
+  subtitle:       { color: DIM, fontSize: 15, lineHeight: 22, marginTop: 10, marginBottom: 22 },
+  example:        { backgroundColor: CARD, borderWidth: 1, borderRadius: 16, padding: 14, marginBottom: 16 },
+  exampleHeader:  { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
+  badge:          { fontSize: 14, fontWeight: '700' },
+  exampleCaption: { color: DIM3, fontSize: 13 },
+  frameBox:       { height: 150, borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.04)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', overflow: 'hidden' },
+  pan:            { borderWidth: 3, borderRadius: 999, alignSelf: 'center', marginTop: '4%', backgroundColor: 'rgba(255,255,255,0.03)' },
+  tips:           { marginTop: 6, marginBottom: 8 },
+  tipRow:         { flexDirection: 'row', alignItems: 'flex-start', marginBottom: 12 },
+  tipDot:         { width: 6, height: 6, borderRadius: 3, backgroundColor: ORANGE, marginTop: 7, marginRight: 12 },
+  tipText:        { color: TEXT, fontSize: 15, lineHeight: 22, flex: 1 },
+  note:           { color: DIM3, fontSize: 13, textAlign: 'center', marginTop: 10 },
+  ctaWrap:        { paddingHorizontal: 20, paddingTop: 10, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.06)' },
+  ctaBtn:         { backgroundColor: ORANGE, borderRadius: 14, paddingVertical: 16, alignItems: 'center' },
+  ctaBtnOff:      { opacity: 0.6 },
+  ctaBtnText:     { color: BG, fontSize: 16, fontWeight: '700' },
 });

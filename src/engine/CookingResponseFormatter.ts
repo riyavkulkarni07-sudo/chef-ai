@@ -41,11 +41,23 @@ export class CookingResponseFormatter {
     state: CookingState,
     prevPhase: CookingPhase | null,
     msSinceLastSpoken: number,
+    // 3a: true when CookingStateEngine's composite burn_risk is climbing past the
+    // intervention floor. Browning/crust are NOT fusion risk signals, so during a
+    // sear riskLevel stays 'low' and the per-phase cooldown below would otherwise
+    // suppress the burn_risk>=55 dispatch for 45-90s — exactly the window where
+    // "browning is accelerating" must be caught before it becomes "it's burning".
+    burnTrajectoryEscalating = false,
   ): boolean {
     const { phase, riskLevel, stability } = state;
 
     // 1. Risk always speaks — overrides all silence rules.
     if (riskLevel !== 'low') return true;
+
+    // 1b. (3a) Trajectory escalation bypasses the phase-repeat cooldown. Every
+    //     downstream guard (shouldDispatch, intervention budgets, decide()) still
+    //     applies, so this cannot turn into spam — it only stops the cooldown
+    //     from swallowing a genuinely escalating burn trajectory.
+    if (burnTrajectoryEscalating) return true;
 
     // 2. Idle and uncertain = nothing happening — stay quiet.
     if (phase === 'idle') return false;

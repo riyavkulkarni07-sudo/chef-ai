@@ -131,12 +131,27 @@ One welcoming sentence. Then the structured steps JSON.
     const isEscalating = recentAlerts
       .filter(a => a.mode === 'warning' || a.mode === 'emergency').length >= 2;
 
+    // B1 (DECISION-2): composite burn_risk escalates the policy mode even when the
+    // discrete current_risk is still 'low' (browning/darkening trajectory). The
+    // browning/darkening trend + score are already in the LLM payload; this note
+    // just makes the model name what's developing and give the heat/stir/flip
+    // action. Crust readiness is deliberately NOT part of burn_risk — it only
+    // changes wording, never severity.
+    const burnRisk     = inferred.burn_risk ?? 0;
+    const burnTrend    = inferred.browning_trend !== 'stable'
+      ? inferred.browning_trend
+      : inferred.darkening_trend;
+    const burnRiskNote = burnRisk >= 55
+      ? `Burn risk ${burnRisk}/100, trend ${burnTrend}. Name what's developing and give the single best heat/stir/flip action to stop it scorching.`
+      : '';
+
     // ── 1. Emergency ──────────────────────────────────────────────────────
     const isEmergency =
       inferred.user_stress === 'panicked' ||
       observed.voice_intent === 'panic' ||
       (inferred.current_risk === 'high' && inferred.consecutive_risk_ticks >= 3) ||
-      observed.ai_oil_risk === 'emergency';
+      observed.ai_oil_risk === 'emergency' ||
+      burnRisk >= 90;   // DECISION-2: critical burn risk
 
     if (isEmergency) {
       return {
@@ -162,6 +177,7 @@ Examples:
       inferred.current_risk === 'high' ||
       observed.ai_oil_risk === 'warning' ||
       (inferred.current_risk === 'medium' && inferred.consecutive_risk_ticks >= 2) ||
+      burnRisk >= 75 ||   // DECISION-2: warning-level burn risk
       isEscalating;
 
     if (isWarning) {
@@ -187,6 +203,7 @@ Examples:
 RESPONSE MODE: WARNING — 15 WORDS MAX.
 Something needs attention. One clear corrective action.
 ${alreadySaid}
+${burnRiskNote}
 ${isEscalating ? 'ESCALATE: previous warnings not working. Be more direct.' : ''}
 Do NOT repeat the same correction. If already said: return response: "".
 urgency_level: "alert" or "warn".
@@ -249,6 +266,32 @@ Acknowledge in 1-3 words, then give the next watch-for cue.
         };
       }
 
+      // STEP ADVANCE — the user asked to move on (any phrasing). Always call
+      // the AI so it can judge readiness from the visual cue + elapsed time +
+      // frame. The actual "advance vs push back once vs force" logic lives in
+      // the edge prompt (driven by user_requested_advance / force_advance flags
+      // that buildPayload attaches). Never idle this — a user request must get a
+      // response.
+      if (intent === 'advance') {
+        return {
+          mode:           'normal',
+          should_call_ai: true,
+          priority:       'user',
+          prompt_override: `
+RESPONSE MODE: STEP ADVANCE REQUEST — 25 WORDS MAX.
+The user asked to move to the next step. Decide from the visual cue, elapsed
+time, and what you can see whether the CURRENT step is actually done.
+- If it IS done (or force_advance is set): set proceed_to_next true. The app
+  will state the next step out loud, so just briefly acknowledge or stay quiet —
+  do NOT restate the full next step yourself.
+- If it is NOT done: set proceed_to_next false and give ONE short reason to
+  wait (e.g. "Give it another minute — the crust isn't set yet").
+Push back at most once; if force_advance is set, always proceed.
+If you cannot see clearly, ask them to show you the pan rather than guessing.
+`.trim(),
+        };
+      }
+
       if (intent === 'confirmation') {
         return { mode: 'idle', should_call_ai: false, priority: 'user', prompt_override: '' };
       }
@@ -258,7 +301,8 @@ Acknowledge in 1-3 words, then give the next watch-for cue.
     const isGuidance =
       inferred.current_risk === 'medium' ||
       inferred.consecutive_risk_ticks >= 1 ||
-      observed.ai_oil_risk === 'monitor';
+      observed.ai_oil_risk === 'monitor' ||
+      burnRisk >= 55;   // DECISION-2: guidance-level burn risk
 
     if (isGuidance) {
       // ARCH-G: guidance cooldown adjusted by alert_sensitivity
@@ -278,6 +322,7 @@ Acknowledge in 1-3 words, then give the next watch-for cue.
 RESPONSE MODE: GUIDANCE — 25 WORDS MAX.
 Something needs a gentle correction. One instruction only.
 Calm and direct. Not alarming.
+${burnRiskNote}
 If you've already said this: return response: "".
 `.trim(),
       };
@@ -373,6 +418,16 @@ Do NOT narrate correct behaviour. Silence is a valid response.
     ];
     if (concernPatterns.some(p => p.test(t))) {
       return { intent: 'question', stress: 'concerned' };
+    }
+
+    // ADVANCE — explicit request to move to the next step. Checked BEFORE
+    // UPDATE/QUESTION so "next" / "move on" route to step progression rather
+    // than a generic question or status update. Deliberately NARROW: a plain
+    // doneness question like "is it done?" stays a QUESTION (so it gets
+    // answered), not a command to advance. Only clear progression phrasing here.
+    if (/\b(next step|move on|move to the next|go to the next|ready for the next|let'?s move on|let'?s go next|proceed|done with this step|finished this step|can we move on|move forward|what'?s next|whats next|next one)\b/.test(t)
+        || /^next$/.test(t)) {
+      return { intent: 'advance', stress: 'calm' };
     }
 
     // QUESTION

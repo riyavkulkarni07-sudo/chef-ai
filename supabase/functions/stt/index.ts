@@ -34,6 +34,23 @@ const SUPABASE_SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 // Module-scope client — same pattern as tts/index.ts (BUG-160)
 const supabaseAdmin = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 
+// SEC-FIX (RATE-1): per-user cap on this paid (Whisper) endpoint. Fail-open on
+// DB error so a transient hiccup never breaks live voice during a real session.
+async function withinRateLimit(
+  userId: string, bucket: string, max: number, windowSeconds: number,
+): Promise<boolean> {
+  try {
+    const { data, error } = await supabaseAdmin.rpc('consume_rate_limit', {
+      p_user_id: userId, p_bucket: bucket, p_max: max, p_window_seconds: windowSeconds,
+    });
+    if (error) { console.warn(`[stt] rate_limit(${bucket}) failed (allowing):`, error.message); return true; }
+    return data !== false;
+  } catch (e) {
+    console.warn(`[stt] rate_limit(${bucket}) threw (allowing):`, e);
+    return true;
+  }
+}
+
 const CORS = {
   "Access-Control-Allow-Origin":  "*",
   "Access-Control-Allow-Headers": "authorization, content-type",
@@ -63,6 +80,14 @@ serve(async (req) => {
       authHeader.replace("Bearer ", "")
     );
     if (error || !user) return new Response("Unauthorized", { status: 401, headers: CORS });
+
+    // SEC-FIX (RATE-1): cap transcription calls per user (generous for one
+    // speaker; only a runaway loop hits it). Over the cap → empty transcript.
+    if (!(await withinRateLimit(user.id, 'stt', 60, 60))) {
+      return new Response(JSON.stringify({ error: "rate_limited", transcript: "" }), {
+        status: 429, headers: { ...CORS, "Content-Type": "application/json" },
+      });
+    }
 
     const { audio_base64, platform } = await req.json();
     if (!audio_base64 || typeof audio_base64 !== 'string') {

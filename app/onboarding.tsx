@@ -147,7 +147,7 @@ function Screen1({ onNext, onSkip }: { onNext(): void; onSkip(): void }) {
           <View style={s1.divLine} />
         </View>
 
-        {/* RIGHT — cooking / ChefAI */}
+        {/* RIGHT — cooking / Solis */}
         <View style={s1.rightCol}>
           <View style={StyleSheet.absoluteFill}>
             <View style={s1.foodBg} />
@@ -173,7 +173,7 @@ function Screen1({ onNext, onSkip }: { onNext(): void; onSkip(): void }) {
           <Text style={{ color: ORANGE }}>{"Cooking shouldn't\nbe stressful."}</Text>
         </Text>
         <Text style={s1.body}>
-          {'ChefAI guides you step-by-step in real time\nso homemade meals '}
+          {'Solis guides you step-by-step in real time\nso homemade meals '}
           <Text style={{ color: ORANGE }}>actually</Text>
           {' turn out amazing.'}
         </Text>
@@ -263,7 +263,7 @@ function Screen2({ onNext, onSkip }: { onNext(): void; onSkip(): void }) {
           <Text style={{ color: '#fff' }}>{'No more guessing.\n'}</Text>
           <Text style={{ color: ORANGE }}>Just perfect results.</Text>
         </Text>
-        <Text style={s2.sub}>{"Unlike recipes or videos, ChefAI adapts\nto what's happening in your kitchen."}</Text>
+        <Text style={s2.sub}>{"Unlike recipes or videos, Solis adapts\nto what's happening in your kitchen."}</Text>
         <View style={s2.compare}>
           <View style={s2.col}>
             <View style={s2.oldPill}><Text style={s2.oldPillText}>THE OLD WAY</Text></View>
@@ -429,7 +429,7 @@ function Screen3({ onNext, onSkip }: { onNext(): void; onSkip(): void }) {
             <Text style={{ color: ORANGE }}>I guide you.</Text>
           </Text>
           <Text style={s3.sub}>
-            ChefAI watches your cooking and gives{'\n'}real-time verbal guidance when it matters.
+            Solis watches your cooking and gives{'\n'}real-time verbal guidance when it matters.
           </Text>
         </View>
 
@@ -654,7 +654,7 @@ function Screen4({ onNext, onSkip }: { onNext(prefs: OnboardingPrefs): void; onS
               <Text style={{ color: ORANGE }}>personal.</Text>
             </Text>
             <Text style={s4.sub}>
-              {'Tell us about your preferences so\nChefAI can cook the right way for you.'}
+              {'Tell us about your preferences so\nSolis can cook the right way for you.'}
             </Text>
           </View>
           {/* Pasta food visual */}

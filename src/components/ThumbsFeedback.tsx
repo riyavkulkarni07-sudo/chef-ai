@@ -36,7 +36,7 @@ export default function ThumbsFeedback({ onFeedback }: Props) {
   return (
     // BUG-138: pointerEvents="none" is the reliable Android guard after feedback given
     <View pointerEvents={given ? 'none' : 'auto'}>
-      <Text style={styles.title}>How did ChefAI do?</Text>
+      <Text style={styles.title}>How did Solis do?</Text>
       <View style={styles.row}>
         <TouchableOpacity
           style={[styles.btn, given === 'up' && styles.btnActive]}

@@ -18,6 +18,7 @@ import { CookingStateFusionEngine, CookingState } from './CookingStateFusionEngi
 import { FrameAnalyser } from './FrameAnalyser';
 import { CookingResponseFormatter } from './CookingResponseFormatter';
 import { ReflexEngine } from './ReflexEngine';
+import { sessionLogger } from './SessionLogger';
 import { CookingStateEngine } from './CookingStateEngine';
 import type { CookingPhase } from './CookingStateFusionEngine';
 
@@ -48,7 +49,11 @@ const PHASE_TRIGGER: Record<string, string> = {
   sauteing:  'motion',
   searing:   'edge_texture_change',
   simmering: 'bubbling',
-  risk:      'visual_recovery',
+  // BUG-10 FIX: risk phase previously mapped to 'visual_recovery', which the UI
+  // treats as the "situation improved" border flash — so an ACTIVE risk lit the
+  // green/orange recovery pulse, exactly backwards. Risk now fires 'risk_check'.
+  // 'visual_recovery' is reserved for genuine post-alert recovery.
+  risk:      'risk_check',
 };
 
 // ─── Cooldowns per trigger type (ms) ─────────────────────────────────────────
@@ -64,15 +69,31 @@ const COOLDOWNS: Record<string, number> = {
   motion:                   3_000,
   edge_texture_change:     10_000,
   bubbling:                10_000,
-  visual_recovery:          4_000,
+  // BUG-10 FIX: risk_check is the risk-phase trigger. Keep it responsive (4s)
+  // so a developing risk is re-evaluated quickly.
+  risk_check:               4_000,
+  // BUG-9 FIX: visual_recovery aligned to documented 20s — genuine recovery
+  // confirmations should not re-fire every few seconds.
+  visual_recovery:         20_000,
   colour_change:           15_000,  // HueShiftDetector: browning — 15s cooldown, fires ~once per browning event
   voice:                    3_000,
-  idle_pulse:              90_000,  // unchanged
-  ingredient_entry:         3_000,  // was 8s
-  ingredient_entry_check:   3_000,  // was 7s
-  step_transition_check:   18_000,  // unchanged
-  emergency:                5_000,  // unchanged
-  resume_from_standby:     20_000,  // unchanged
+  // BUG-9 FIX: idle_pulse aligned to documented 45s.
+  // BUG-FIX (high-risk cadence): TimerEngine pulses every 20s on high-risk steps
+  // (vs 45s normal). A 45s cooldown here silently dropped those faster high-risk
+  // pulses, collapsing them back to ~45s. The cooldown must sit *below* the
+  // tightest TimerEngine idle interval (20s) so it never blocks an intended pulse.
+  // TimerEngine's 20s/45s intervals remain the real cadence control, and it is the
+  // only emitter of idle_pulse, so there is no spam risk from the lower value.
+  idle_pulse:              18_000,
+  // BUG-9 FIX: ingredient_entry aligned to documented 2s.
+  ingredient_entry:         2_000,
+  // P1-4: 3s → 5s. Ingredient-presence polling drives paid GPT-4o vision calls;
+  // 5s still feels responsive for "is it in the pan yet" while cutting the
+  // per-ingredient vision-call volume by ~40%.
+  ingredient_entry_check:   5_000,
+  step_transition_check:   18_000,
+  // BUG-9 FIX: emergency aligned to documented 4s.
+  emergency:                4_000,
 };
 
 // ─── Intervention budget ──────────────────────────────────────────────────────
@@ -88,6 +109,7 @@ type AdviceCategory = 'heat' | 'timing' | 'ingredient' | 'quality' | 'safety' | 
 
 const TRIGGER_CATEGORY: Record<string, AdviceCategory> = {
   visual_recovery:        'safety',
+  risk_check:             'safety',  // BUG-10: risk-phase trigger
   emergency:              'safety',
   motion:                 'quality',
   colour_change:          'quality',  // HueShiftDetector now generates this
@@ -108,8 +130,6 @@ export class TriggerEngine {
   private lastFired   = new Map<string, number>();
   private queue:      TriggerPayload[] = [];
   private processing  = false;
-  private standby     = false;
-  private paused      = false;
   private recheckIds: ReturnType<typeof setTimeout>[] = [];
 
   private stepInterventions      = 0;
@@ -118,8 +138,9 @@ export class TriggerEngine {
   private lastPhase:    CookingPhase | null = null;
   private lastSpokenAt: number = 0;
 
-  private lastResponseLandedAt:  number  = 0;
-  private lastResponseWasUseful: boolean = false;
+  // 3a: burn_risk value at the last camera dispatch. Used to detect a *climbing*
+  // burn trajectory so it can bypass the phase-repeat cooldown (see shouldSpeak).
+  private lastBurnRiskAtSpeak: number = 0;
 
   // ARCH-U: last advice category + when it fired + what risk level it was at
   private lastAdviceCategory:   AdviceCategory = null;
@@ -160,16 +181,6 @@ export class TriggerEngine {
     FrameAnalyser.getInstance().setVideoRef(ref);
   }
 
-  setStandby(active: boolean): void {
-    this.standby = active;
-    if (active) { FrameAnalyser.getInstance().stop();  console.log('[TriggerEngine] standby ON'); }
-    else        { FrameAnalyser.getInstance().start(); console.log('[TriggerEngine] standby OFF'); }
-  }
-
-  isStandby(): boolean { return this.standby; }
-
-  setPaused(paused: boolean): void { this.paused = paused; }
-
   setUserTranscriptCallback(fn: (transcript: string) => void): void {
     this.onUserTranscript = fn;
   }
@@ -177,18 +188,7 @@ export class TriggerEngine {
   notifySpoken(): void { this.lastSpokenAt = Date.now(); }
 
   notifyAlertSpoken(): void {
-    this.setPaused(false);
     this.notifySpoken();
-  }
-
-  notifyResponseLanded(wasUseful = true): void {
-    this.lastResponseLandedAt  = Date.now();
-    this.lastResponseWasUseful = wasUseful;
-    console.log(`[TriggerEngine] response landed — useful: ${wasUseful}`);
-  }
-
-  getLastResponseLanded(): { at: number; wasUseful: boolean } {
-    return { at: this.lastResponseLandedAt, wasUseful: this.lastResponseWasUseful };
   }
 
   // ARCH-T: called by FrameAnalyser when significant motion is detected
@@ -207,15 +207,47 @@ export class TriggerEngine {
     this.stepInterventions    = 0;
     this.lastAdviceCategory   = null;
     this.lastAdviceCategoryAt = 0;
+    // 3a: a new step is a new cooking context — reset the burn trajectory
+    // baseline so an early escalation in the new step isn't measured against the
+    // previous step's (possibly high) burn_risk.
+    this.lastBurnRiskAtSpeak  = 0;
     // BUG-6: clear trust window on step advance — a risk that resolved in step N
     // should not silence the first 20s of step N+1, which may be a different action
     this.trustWindowStart     = 0;
-    console.log('[TriggerEngine] step advanced — budget + category + trust window reset');
+    // BUG-11 FIX: re-arm one-shot detectors (bubble/edge) and the fusion window
+    // on step advance. Previously one-shots were only reset on phase transition,
+    // so a new step that stayed in the same phase could never re-detect crust /
+    // bubbling. A new step is a new cooking context and should re-arm them.
+    FrameAnalyser.getInstance().resetOneShots();
+    CookingStateFusionEngine.getInstance().resetOnPhaseTransition();
+    console.log('[TriggerEngine] step advanced — budget + category + trust window + one-shots reset');
   }
 
   onResponseReceived(): void {
     this.processing = false;
     if (this.queue.length > 0) this.processNext();
+  }
+
+  // Used by cooking-session for manual AI calls (the "Next Step" button and the
+  // cut-open confirm) that don't flow through the queue but still occupy the
+  // single in-flight AI slot. Marking the processor busy means camera/timer
+  // triggers that fire mid-call are enqueued and wait, rather than being pumped
+  // (and dropped) while the manual call is running. Always paired with the
+  // onResponseReceived()/reinject() call in the manual path's finally block,
+  // which releases the slot — so processing can never get stuck true.
+  beginExternalCall(): void {
+    this.processing = true;
+  }
+
+  // H3: re-inject an event that already passed all gating but was deferred because
+  // another AI call was in flight (e.g. a panic / voice question that arrived
+  // during a manual step-check). Bypasses cooldown/budget (it already cleared
+  // them) and dispatches immediately. Called by cooking-session when the in-flight
+  // call finishes. Front of queue so it's handled before pending camera triggers.
+  reinject(payload: TriggerPayload): void {
+    this.queue.unshift(payload);
+    this.processing = false;
+    this.processNext();
   }
 
   // ── ARCH-R: Pre-filter — should this trigger reach GPT at all? ─────────────
@@ -231,6 +263,13 @@ export class TriggerEngine {
 
     // Emergency and user triggers always go through
     if (priority === 'emergency' || priority === 'user') return 'voice';
+
+    // B2: high composite burn risk (gradual browning/darkening trajectory) must
+    // reach the model WITH a frame and be voiceable, even when the discrete
+    // fusion riskLevel is still 'low' (browning/crust are not risk signals).
+    // This is the path the "intervene before it burns" scenarios depend on.
+    const burnRisk = CookingStateEngine.getInstance().get()?.inferred.burn_risk ?? 0;
+    if (burnRisk >= 55) return 'voice';
 
     // ARCH-V: trust window — user just resolved a risk, back off for 20s
     // (unless it's a new high-risk event)
@@ -291,6 +330,22 @@ export class TriggerEngine {
     const triggerType = PHASE_TRIGGER[state.phase];
     if (!triggerType) return;
 
+    // INTENSITY-1 (merge): forward the per-detector intensity/trend readings into
+    // CookingStateEngine every tick so buildLLMState can attach them + the ~60s
+    // signal history to the AI payload. Done before the early-returns below so
+    // the readings stay current even on ticks where we choose not to speak.
+    CookingStateEngine.getInstance().setSignalReadings(
+      state.signal_readings,
+      CookingStateFusionEngine.getInstance().getSignalHistory(),
+    );
+
+    // A1: feed the live fusion phase + risk into CookingStateEngine so the
+    // policy layer and the LLM payload reflect the camera, not just the last AI
+    // response. Both methods no-op safely if the engine isn't initialised yet,
+    // and onPhaseChange ignores 'uncertain' / unchanged phases (see A2).
+    CookingStateEngine.getInstance().onPhaseChange(state.phase, state.riskLevel);
+    CookingStateEngine.getInstance().onRiskTick(state.riskLevel);
+
     // ARCH-Q: evaluate reflex layer first — if it fires and suppresses GPT, skip.
     // BUG-8: cameraStable was previously derived from userMomentum which is wrong —
     // user movement (cooking) ≠ camera instability (phone shaking). Use the actual
@@ -304,7 +359,16 @@ export class TriggerEngine {
     }
 
     const msSinceLastSpoken = Date.now() - this.lastSpokenAt;
-    if (!CookingResponseFormatter.shouldSpeak(state, this.lastPhase, msSinceLastSpoken)) {
+    // 3a: detect a climbing burn trajectory (browning/darkening building) so it
+    // can bypass the per-phase cooldown. 55 matches shouldDispatch's voice floor;
+    // requiring a rise since we last spoke avoids re-firing on a plateau.
+    const burnRiskNow = engineState?.inferred.burn_risk ?? 0;
+    const TRAJECTORY_BURN_FLOOR = 55;
+    const TRAJECTORY_BURN_RISE  = 8;
+    const burnTrajectoryEscalating =
+      burnRiskNow >= TRAJECTORY_BURN_FLOOR &&
+      burnRiskNow >= this.lastBurnRiskAtSpeak + TRAJECTORY_BURN_RISE;
+    if (!CookingResponseFormatter.shouldSpeak(state, this.lastPhase, msSinceLastSpoken, burnTrajectoryEscalating)) {
       return;
     }
 
@@ -335,6 +399,9 @@ export class TriggerEngine {
 
     const wasEnqueued = this.enqueueInternal(payload);
     if (wasEnqueued) {
+      // 3a: remember the burn_risk we just spoke at, so the next escalation is
+      // measured as a *rise* from here (prevents re-firing on a plateau).
+      this.lastBurnRiskAtSpeak = burnRiskNow;
       // On phase transition: reset one-shot detectors and fusion window
       // so bubble/edge/hue/crust can re-fire in the new phase
       if (this.lastPhase !== null && this.lastPhase !== state.phase &&
@@ -409,7 +476,15 @@ export class TriggerEngine {
 
   scheduleRecheck(seconds: number): void {
     if (this.recheckIds.length >= 20) return;
-    const id = setTimeout(() => this.enqueueStepCheck(), seconds * 1000);
+    const id = setTimeout(() => {
+      // The model explicitly asked us to re-check after this delay (timeout
+      // re-estimate loop). If `seconds` is shorter than the step_transition_check
+      // cooldown (18s), canFire() would otherwise drop this recheck and stall the
+      // loop. Clear the last-fired stamp so this intentional recheck always lands;
+      // enqueueInternal re-stamps it, so the normal cooldown still applies after.
+      this.lastFired.delete('step_transition_check');
+      this.enqueueStepCheck();
+    }, seconds * 1000);
     this.recheckIds.push(id);
   }
 
@@ -423,14 +498,6 @@ export class TriggerEngine {
   enqueue(payload: TriggerPayload): void { this.enqueueInternal(payload); }
 
   private enqueueInternal(payload: TriggerPayload): boolean {
-    if (this.standby && payload.priority !== 'emergency') {
-      console.log(`[TriggerEngine] dropped (standby): ${payload.type}`);
-      return false;
-    }
-    if (this.paused && payload.priority === 'camera') {
-      console.log(`[TriggerEngine] dropped (paused): ${payload.type}`);
-      return false;
-    }
     if (!this.canFire(payload.type)) {
       console.log(`[TriggerEngine] dropped (cooldown): ${payload.type}`);
       return false;
@@ -458,15 +525,17 @@ export class TriggerEngine {
       this.queue.push(payload);
     }
     console.log(`[TriggerEngine] enqueued: ${payload.type} (priority: ${payload.priority}, tier: ${payload.response_tier ?? 'voice'})`);
+    sessionLogger.log('trigger', { type: payload.type, priority: payload.priority, tier: payload.response_tier ?? 'voice' });
     if (!this.processing) this.processNext();
     return true;
   }
 
   private enqueueExempt(payload: TriggerPayload): void {
-    if (this.standby && payload.priority !== 'emergency') return;
-    if (!this.canFire(payload.type)) return;
+    // H2: an emergency-priority utterance (e.g. a panicked "it's on fire!") must
+    // never be dropped by the 3s 'voice' cooldown. Only rate-limit non-emergency.
+    if (payload.priority !== 'emergency' && !this.canFire(payload.type)) return;
 
-    if (payload.priority === 'user' && payload.type !== 'resume_from_standby') {
+    if (payload.priority === 'user') {
       const windowStart = Date.now() - SESSION_WINDOW_MS;
       this.sessionInterventionLog = this.sessionInterventionLog.filter(t => t > windowStart);
       if (this.sessionInterventionLog.length >= SESSION_MAX_INTERVENTIONS_PER_WINDOW * 2) {
@@ -523,14 +592,10 @@ export class TriggerEngine {
     this.queue                  = [];
     this.lastFired.clear();
     this.processing             = false;
-    this.standby                = false;
-    this.paused                 = false;
     this.stepInterventions      = 0;
     this.sessionInterventionLog = [];
     this.lastPhase              = null;
     this.lastSpokenAt           = 0;
-    this.lastResponseLandedAt   = 0;
-    this.lastResponseWasUseful  = false;
     this.lastAdviceCategory     = null;
     this.lastAdviceCategoryAt   = 0;
     this.lastAdviceRiskLevel    = 'low';

@@ -21,6 +21,11 @@
 //            melspectrogram.onnx, embedding_model.onnx, hey_chef.onnx
 //          Metro bundles them via assetExts in metro.config.js.
 //          WakeWordEngine.ts runs the full openWakeWord pipeline on-device.
+//  ONNX-ANDROID: ./plugins/withOnnxRuntimeFix pins onnxruntime-android to a
+//          fixed version. onnxruntime-react-native requests
+//          "latest.integration@aar", which makes Gradle read maven-metadata.xml
+//          and fail on the EAS build image (SAXNotRecognizedException). Pinning
+//          the version skips that metadata lookup.
 //  BILLING: com.android.vending.BILLING added to Android permissions (RevenueCat).
 //  SDK35: Android compileSdkVersion bumped to 35.
 
@@ -90,6 +95,10 @@ module.exports = {
       // BUG-15: expo-av plugin required for iOS audio session configuration.
       // Without it, audio ducks/cuts when the screen locks during a cooking session.
       'expo-av',
+      // ONNX-ANDROID: pins onnxruntime-android to a fixed version so Gradle
+      // fetches the AAR directly instead of resolving "latest.integration"
+      // (which fails to parse maven-metadata.xml on the EAS build image).
+      './plugins/withOnnxRuntimeFix',
       // NOTE: ./plugins/withWakeWord has been REMOVED. It was a Porcupine config
       // plugin that patched the native Android/iOS build for wake-word detection.
       // Porcupine is gone; keeping the plugin would cause `expo prebuild` to crash
@@ -99,7 +108,23 @@ module.exports = {
         {
           ios:     { deploymentTarget: '15.1' },
           // compileSdkVersion bumped to 35 to match your config.
-          android: { compileSdkVersion: 35, targetSdkVersion: 34 },
+          android: {
+            compileSdkVersion: 35,
+            targetSdkVersion: 34,
+            // onnxruntime-react-native + react-native-live-audio-stream both
+            // bundle native .so files that collide with React Native's own
+            // libreactnative.so at packaging time ("More than one file with OS
+            // independent path"). pickFirst tells Gradle to take the first copy
+            // instead of failing the build. Idempotent — a no-op if there is no
+            // actual collision. libc++_shared.so is included pre-emptively since
+            // native ML libs commonly duplicate it too.
+            packagingOptions: {
+              pickFirst: [
+                '**/libreactnative.so',
+                '**/libc++_shared.so',
+              ],
+            },
+          },
         },
       ],
       [

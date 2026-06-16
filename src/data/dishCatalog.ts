@@ -3216,3 +3216,35 @@ export function inferCookware(dish: Dish | null | undefined): string {
   // Default.
   return 'a frying pan or skillet';
 }
+
+// ─── Search helpers ─────────────────────────────────────────────────────────
+// Used by dish-search.tsx. Previously these were referenced but never exported,
+// so the screen silently fell back to its own local matcher (name/category/tags
+// only). These are the canonical exports the screen prefers; they additionally
+// match sub_category and each variant's label / region / tagline, so they return
+// a superset of the old fallback's results (never fewer for the same query).
+// filter() returns a fresh array each call, so the source ALL_DISHES is never
+// mutated by callers that sort/slice the result.
+
+export function searchDishes(query: string): Dish[] {
+  const q = (query ?? '').trim().toLowerCase();
+  if (!q) return [...ALL_DISHES];
+  return ALL_DISHES.filter(d =>
+    d.name.toLowerCase().includes(q) ||
+    d.category.some(c => c.toLowerCase().includes(q)) ||
+    (d.sub_category ?? '').toLowerCase().includes(q) ||
+    (d.tags ?? []).some(t => t.toLowerCase().includes(q)) ||
+    d.variants.some(v =>
+      v.label.toLowerCase().includes(q) ||
+      v.region.toLowerCase().includes(q) ||
+      (v.tagline ?? '').toLowerCase().includes(q)
+    )
+  );
+}
+
+// Exact category match against a dish's category[] array — mirrors the chip
+// filter in dish-search.tsx (categories carry exact catalog ids).
+export function getDishesByCategory(category: string): Dish[] {
+  if (!category) return [...ALL_DISHES];
+  return ALL_DISHES.filter(d => d.category.includes(category));
+}

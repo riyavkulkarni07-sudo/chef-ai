@@ -16,6 +16,7 @@
 //           "I can see your pan — ready when you are".
 
 import * as FileSystem from 'expo-file-system';
+import { sessionLogger } from './SessionLogger';
 import jpeg from 'jpeg-js';
 import { CookingStateFusionEngine } from './CookingStateFusionEngine';
 import type { CookingSignal } from './CookingStateFusionEngine';
@@ -60,6 +61,11 @@ const STEAM_SOFT_MOTION_MIN     = 3;
 const STEAM_SOFT_MOTION_MAX     = 18;
 const STEAM_FRACTION            = 0.012;
 
+// Fog detection: when variance across the entire frame drops below this for
+// sustained ticks, the lens is likely fogged from steam.
+const FOG_VARIANCE_THRESHOLD    = 60;
+const FOG_SUSTAINED_TICKS       = 6;   // ~5.4s at 900ms intervals
+
 // ─── Utility ──────────────────────────────────────────────────────────────────
 
 function luminance(r: number, g: number, b: number): number {
@@ -70,6 +76,8 @@ function luminance(r: number, g: number, b: number): number {
 
 class LuminanceDetector {
   private history: number[] = [];
+  // INTENSITY-1 (merge): last dark-pixel fraction, exposed as 0-1 intensity.
+  private lastFraction = 0;
 
   // BUG-100: was returning 'darkening' which is not in CookingSignal.
   // Now returns 'dark_region' which IS in the union and maps to 'risk' phase.
@@ -79,6 +87,7 @@ class LuminanceDetector {
       if (luminance(pixels[i], pixels[i + 1], pixels[i + 2]) < 35) dark++;
     }
     const fraction = dark / total;
+    this.lastFraction = fraction;  // INTENSITY-1 (merge)
     this.history.push(fraction);
     if (this.history.length > 4) this.history.shift();
 
@@ -95,12 +104,34 @@ class LuminanceDetector {
     return null;
   }
 
+  // INTENSITY-1 (merge): dark-pixel fraction is already 0-1; clamp for safety.
+  intensity(): number { return Math.max(0, Math.min(1, this.lastFraction)); }
+
+  // FEATURE #6: classify the rate of darkening from the existing 4-frame history.
+  // Returns 'rapid' (sharp jump in dark-pixel fraction), 'rising' (gradual climb),
+  // or 'stable'. This powers "the edges are darkening faster than before" wording
+  // and feeds CookingStateEngine.burn_risk. Read-only — does not affect signals.
+  getDarkeningTrend(): 'stable' | 'rising' | 'rapid' {
+    if (this.history.length < 2) return 'stable';
+    const last = this.history[this.history.length - 1];
+    const prev = this.history[this.history.length - 2];
+    const delta = last - prev;
+    // Compare against the oldest sample in the window for a slower trend too.
+    const oldest = this.history[0];
+    const slowDelta = last - oldest;
+    if (delta > 0.10) return 'rapid';
+    if (delta > 0.03 || slowDelta > 0.06) return 'rising';
+    return 'stable';
+  }
+
   reset(): void { this.history = []; }
 }
 
 class MotionDetector {
   private prev: Uint8ClampedArray | null = null;
   private wasActive = false;
+  // INTENSITY-1 (merge): last changed-pixel fraction, normalized for 0-1 intensity.
+  private lastFraction = 0;
 
   tick(pixels: Uint8ClampedArray, total: number): CookingSignal | null {
     if (!this.prev) { this.prev = pixels.slice(); return null; }
@@ -115,10 +146,18 @@ class MotionDetector {
     }
     this.prev = pixels.slice();
 
-    const active = changed / total > MOTION_FRACTION_ACTIVE;
+    const fraction = changed / total;
+    this.lastFraction = fraction;  // INTENSITY-1 (merge)
+    const active = fraction > MOTION_FRACTION_ACTIVE;
     if (active && !this.wasActive)  { this.wasActive = true;  return 'motion_started'; }
     if (!active && this.wasActive)  { this.wasActive = false; return 'motion_stopped'; }
     return null;
+  }
+
+  // INTENSITY-1 (merge): scale changed-fraction so the active threshold (~0.06)
+  // maps to a meaningful mid-range intensity; clamp to [0,1].
+  intensity(): number {
+    return Math.max(0, Math.min(1, this.lastFraction / (MOTION_FRACTION_ACTIVE * 4)));
   }
 
   reset(): void { this.prev = null; this.wasActive = false; }
@@ -126,9 +165,14 @@ class MotionDetector {
 
 class ShimmerDetector {
   private done = false;
+  // INTENSITY-1 (merge): last centre-region luminance variance, normalized.
+  private lastVariance = 0;
 
   tick(pixels: Uint8ClampedArray, width: number, height: number): CookingSignal | null {
-    if (this.done) return null;
+    // INTENSITY-1 (merge): compute variance every tick (cheap on the centre
+    // crop) so intensity stays live even after the one-shot signal has fired.
+    // This does NOT change the signal behaviour — the `done` guard below still
+    // suppresses repeat 'oil_shimmer' emissions exactly as before.
     const x0 = Math.floor(width * 0.375);
     const x1 = Math.floor(width * 0.625);
     const y0 = Math.floor(height * 0.375);
@@ -146,13 +190,20 @@ class ShimmerDetector {
     const mean = brightnesses.reduce((a, b) => a + b, 0) / brightnesses.length;
     const variance =
       brightnesses.reduce((a, b) => a + (b - mean) ** 2, 0) / brightnesses.length;
+    this.lastVariance = variance;  // INTENSITY-1 (merge)
 
+    if (this.done) return null;
     if (variance > SHIMMER_VARIANCE) { this.done = true; return 'oil_shimmer'; }
     return null;
   }
 
+  // INTENSITY-1 (merge): normalize variance against the shimmer threshold.
+  intensity(): number {
+    return Math.max(0, Math.min(1, this.lastVariance / (SHIMMER_VARIANCE * 2)));
+  }
+
   // ARCH-K: reset() makes done=false so shimmer can fire again in a new session
-  reset(): void { this.done = false; }
+  reset(): void { this.done = false; this.lastVariance = 0; }
 }
 
 // Time-based decay: reset done after 60s so bubble resumption is caught
@@ -161,6 +212,8 @@ const BUBBLE_DECAY_MS = 60_000;
 class BubbleDetector {
   private done = false;
   private lastFiredAt: number | null = null;
+  // INTENSITY-1 (merge): last small-diff fraction (bubble activity level).
+  private lastFraction = 0;
 
   tick(pixels: Uint8ClampedArray, prev: Uint8ClampedArray | null, total: number): CookingSignal | null {
     // Decay: if bubbling fired 60s+ ago and subsided, allow re-detection
@@ -168,8 +221,11 @@ class BubbleDetector {
       this.done = false;
       this.lastFiredAt = null;
     }
-    if (this.done || !prev) return null;
+    if (!prev) return null;
 
+    // INTENSITY-1 (merge): compute the small-diff fraction every tick we have a
+    // prev frame, so bubble intensity/trend stay live even while `done` latched.
+    // The `done` guard below still suppresses repeat 'bubbling' emissions.
     let small = 0;
     for (let i = 0; i < pixels.length; i += 4) {
       const diff =
@@ -178,14 +234,23 @@ class BubbleDetector {
          Math.abs(pixels[i + 2] - prev[i + 2])) / 3;
       if (diff > BUBBLE_SMALL_DIFF_MIN && diff < BUBBLE_SMALL_DIFF_MAX) small++;
     }
+    const fraction = small / total;
+    this.lastFraction = fraction;  // INTENSITY-1 (merge)
 
-    if (small / total > BUBBLE_FRACTION) { this.done = true; this.lastFiredAt = Date.now(); return 'bubbling'; }
+    if (this.done) return null;
+    if (fraction > BUBBLE_FRACTION) { this.done = true; this.lastFiredAt = Date.now(); return 'bubbling'; }
     return null;
+  }
+
+  // INTENSITY-1 (merge): normalize bubble fraction against its detection
+  // threshold. This is the signal that powers "the simmer is getting stronger".
+  intensity(): number {
+    return Math.max(0, Math.min(1, this.lastFraction / (BUBBLE_FRACTION * 3)));
   }
 
   // resetOneShot: called on phase transition so bubbling can re-fire
   resetOneShot(): void { this.done = false; this.lastFiredAt = null; }
-  reset(): void { this.done = false; this.lastFiredAt = null; }
+  reset(): void { this.done = false; this.lastFiredAt = null; this.lastFraction = 0; }
 }
 
 // Time-based decay: reset done after 60s so crust re-development is caught
@@ -195,8 +260,17 @@ class EdgeDetector {
   private prevMean: number | null = null;
   private done = false;
   private lastFiredAt: number | null = null;
+  // INTENSITY-1 (merge): last edge-luminance drop magnitude (crust strength).
+  private lastDrop = 0;
 
   tick(pixels: Uint8ClampedArray, width: number, height: number): CookingSignal | null {
+    // BUG-1 FIX: decay check must run BEFORE the `done` early-return, otherwise
+    // it is unreachable and `done` never resets (crust re-development never
+    // re-fires). Mirrors BubbleDetector, which places its decay before the guard.
+    if (this.done && this.lastFiredAt !== null && Date.now() - this.lastFiredAt >= EDGE_DECAY_MS) {
+      this.done = false;
+      this.lastFiredAt = null;
+    }
     if (this.done) return null;
 
     const edge: number[] = [];
@@ -215,114 +289,53 @@ class EdgeDetector {
 
     if (edge.length === 0) return null;
     const mean = edge.reduce((a, b) => a + b, 0) / edge.length;
+    // INTENSITY-1 (merge): track the drop magnitude (0 when brightening).
+    if (this.prevMean !== null) {
+      this.lastDrop = Math.max(0, this.prevMean - mean);
+    }
     if (this.prevMean !== null && this.prevMean - mean > EDGE_DELTA_THRESHOLD) {
       this.done = true;
       this.lastFiredAt = Date.now();
+      this.prevMean = mean;
       return 'edge_crust';
-    }
-    // Decay: reset if 60s passed (crust can deepen or re-form)
-    if (this.done && this.lastFiredAt !== null && Date.now() - this.lastFiredAt >= EDGE_DECAY_MS) {
-      this.done = false;
-      this.lastFiredAt = null;
     }
     this.prevMean = mean;
     return null;
   }
 
+  // INTENSITY-1 (merge): normalize the drop against the crust threshold.
+  intensity(): number {
+    return Math.max(0, Math.min(1, this.lastDrop / (EDGE_DELTA_THRESHOLD * 1.5)));
+  }
+
   // ARCH-K: reset() makes done=false so edge crust can fire in a new session
   resetOneShot(): void { this.done = false; this.lastFiredAt = null; }
-  reset(): void { this.prevMean = null; this.done = false; this.lastFiredAt = null; }
+  reset(): void { this.prevMean = null; this.done = false; this.lastFiredAt = null; this.lastDrop = 0; }
 }
 
-// SmokeDetector — detects cooking smoke before it becomes a fire hazard.
-// Smoke has two distinct visual signatures:
-//   1. Rapid luminance drop — the frame darkens as smoke obscures the scene
-//   2. Low colour saturation — smoke is grey/brown, desaturating the image
-// Both must be present together to distinguish smoke from normal steam or
-// a user simply covering the camera. Fires 'smoke_detected' once per session.
-// Cooldown is managed by ReflexEngine — this detector just signals.
-class SmokeDetector {
-  private lumHistory: number[]  = [];
-  private satHistory: number[]  = [];
-  private done = false;
-
-  private avgLuminance(pixels: Uint8ClampedArray): number {
-    let sum = 0;
-    let count = 0;
-    for (let i = 0; i < pixels.length; i += 4) {
-      // Skip very dark pixels (< 20) — likely borders/shadows, not scene
-      const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      if (lum > 20) { sum += lum; count++; }
-    }
-    return count > 0 ? sum / count : 0;
-  }
-
-  private avgSaturation(pixels: Uint8ClampedArray): number {
-    let satSum = 0;
-    let count  = 0;
-    for (let i = 0; i < pixels.length; i += 4) {
-      const r = pixels[i] / 255, g = pixels[i + 1] / 255, b = pixels[i + 2] / 255;
-      const max = Math.max(r, g, b);
-      const min = Math.min(r, g, b);
-      const lum = (max + min) / 2;
-      // Only consider non-dark pixels
-      if (lum > 0.08) {
-        const sat = max === min ? 0 : (max - min) / (1 - Math.abs(2 * lum - 1));
-        satSum += sat;
-        count++;
-      }
-    }
-    return count > 0 ? satSum / count : 0;
-  }
-
-  tick(pixels: Uint8ClampedArray): CookingSignal | null {
-    if (this.done) return null;
-
-    const lum = this.avgLuminance(pixels);
-    const sat = this.avgSaturation(pixels);
-
-    this.lumHistory.push(lum);
-    this.satHistory.push(sat);
-
-    // Need at least 6 samples (~5s at 900ms interval) before judging
-    if (this.lumHistory.length < 6) return null;
-    if (this.lumHistory.length > 15) {
-      this.lumHistory.shift();
-      this.satHistory.shift();
-    }
-
-    const recentLum  = this.lumHistory.slice(-3).reduce((a, b) => a + b, 0) / 3;
-    const earlierLum = this.lumHistory.slice(0, 3).reduce((a, b) => a + b, 0) / 3;
-    const recentSat  = this.satHistory.slice(-3).reduce((a, b) => a + b, 0) / 3;
-
-    // Smoke: luminance dropped >15% AND saturation is below 0.25 (grey/brown haze)
-    // The combined condition avoids false positives from the user simply
-    // moving away or covering the camera (which drops lum but not sat uniformly).
-    const lumDropped    = earlierLum > 30 && recentLum < earlierLum * 0.85;
-    const colourGreyed  = recentSat < 0.25;
-
-    if (lumDropped && colourGreyed) {
-      this.done = true;
-      return 'smoke_detected';
-    }
-
-    return null;
-  }
-
-  reset(): void {
-    this.lumHistory = [];
-    this.satHistory = [];
-    this.done = false;
-  }
-}
+// P2-3: time-based decay so steam re-arms after it has genuinely subsided.
+// Mirrors BUBBLE_DECAY_MS / EDGE_DECAY_MS. Steam is a re-occurring event (lid
+// on/off, adding cold ingredients) — previously it fired once per session and
+// never again. NOTE: SteamDetector is deliberately NOT added to resetOneShots()
+// (phase transitions) — that path is intentionally one-shot to avoid spurious
+// repeats; this gentler 60s decay re-arm is the only re-arm for steam.
+const STEAM_DECAY_MS = 60_000;
 
 class SteamDetector {
   private prevUpper: Uint8ClampedArray | null = null;
   private done = false;
+  private lastFiredAt: number | null = null;
+  // INTENSITY-1 (merge): last soft-motion fraction in the upper third.
+  private lastFraction = 0;
 
   tick(pixels: Uint8ClampedArray, width: number, height: number): CookingSignal | null {
-    if (this.done) return null;
+    // P2-3: decay — if steam fired 60s+ ago and has since subsided, re-arm so a
+    // fresh burst of steam is caught again. Runs before the prevUpper guard,
+    // mirroring BubbleDetector's decay placement.
+    if (this.done && this.lastFiredAt !== null && Date.now() - this.lastFiredAt >= STEAM_DECAY_MS) {
+      this.done = false;
+      this.lastFiredAt = null;
+    }
 
     const upperEnd = Math.floor(height / 3);
     const upper    = pixels.slice(0, upperEnd * width * 4);
@@ -341,14 +354,112 @@ class SteamDetector {
       if (diff > STEAM_SOFT_MOTION_MIN && diff < STEAM_SOFT_MOTION_MAX) soft++;
     }
     this.prevUpper = upper.slice();
+    this.lastFraction = soft / total;  // INTENSITY-1 (merge)
 
-    if (soft / total > STEAM_FRACTION) { this.done = true; return 'steam_detected'; }
+    if (this.done) return null;
+    if (this.lastFraction > STEAM_FRACTION) { this.done = true; this.lastFiredAt = Date.now(); return 'steam_detected'; }
     return null;
   }
 
-  reset(): void { this.prevUpper = null; this.done = false; }
+  // INTENSITY-1 (merge): normalize soft-motion fraction against the threshold.
+  // This powers "the steam is rapidly increasing" trend reasoning.
+  intensity(): number {
+    return Math.max(0, Math.min(1, this.lastFraction / (STEAM_FRACTION * 4)));
+  }
+
+  reset(): void { this.prevUpper = null; this.done = false; this.lastFiredAt = null; this.lastFraction = 0; }
 }
 
+// SmokeDetector — detects cooking smoke before it becomes a fire hazard.
+// Smoke has two distinct visual signatures:
+//   1. Rapid luminance drop — the frame darkens as smoke obscures the scene
+//   2. Low colour saturation — smoke is grey/brown, desaturating the image
+// Both must be present together to distinguish smoke from normal steam or
+// a user simply covering the camera. Fires 'smoke_detected' once per session.
+// Cooldown is managed by ReflexEngine — this detector just signals.
+class SmokeDetector {
+  private lumHistory: number[]  = [];
+  private satHistory: number[]  = [];
+  private done = false;
+  // INTENSITY-1 (merge): last composite smoke intensity (0-1).
+  private lastIntensity = 0;
+
+  private avgLuminance(pixels: Uint8ClampedArray): number {
+    let sum = 0;
+    let count = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (lum > 20) { sum += lum; count++; }
+    }
+    return count > 0 ? sum / count : 0;
+  }
+
+  private avgSaturation(pixels: Uint8ClampedArray): number {
+    let satSum = 0;
+    let count  = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const r = pixels[i] / 255, g = pixels[i + 1] / 255, b = pixels[i + 2] / 255;
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+      const lum = (max + min) / 2;
+      if (lum > 0.08) {
+        const sat = max === min ? 0 : (max - min) / (1 - Math.abs(2 * lum - 1));
+        satSum += sat;
+        count++;
+      }
+    }
+    return count > 0 ? satSum / count : 0;
+  }
+
+  tick(pixels: Uint8ClampedArray): CookingSignal | null {
+    const lum = this.avgLuminance(pixels);
+    const sat = this.avgSaturation(pixels);
+
+    this.lumHistory.push(lum);
+    this.satHistory.push(sat);
+
+    if (this.lumHistory.length < 6) return null;
+    if (this.lumHistory.length > 15) {
+      this.lumHistory.shift();
+      this.satHistory.shift();
+    }
+
+    const recentLum  = this.lumHistory.slice(-3).reduce((a, b) => a + b, 0) / 3;
+    const earlierLum = this.lumHistory.slice(0, 3).reduce((a, b) => a + b, 0) / 3;
+    const recentSat  = this.satHistory.slice(-3).reduce((a, b) => a + b, 0) / 3;
+
+    const lumDropped    = earlierLum > 30 && recentLum < earlierLum * 0.85;
+    const colourGreyed  = recentSat < 0.25;
+
+    // INTENSITY-1 (merge): composite smoke intensity — how far luminance has
+    // dropped relative to the 15% trigger, combined with how grey the frame is.
+    // Stays live each tick so smoke trend can be reasoned about even after the
+    // one-shot 'smoke_detected' has fired.
+    const dropRatio = earlierLum > 0 ? Math.max(0, (earlierLum - recentLum) / earlierLum) : 0;
+    const dropScore = Math.min(1, dropRatio / 0.15);            // 1.0 at the 15% trigger
+    const greyScore = Math.max(0, Math.min(1, (0.40 - recentSat) / 0.40));
+    this.lastIntensity = Math.max(0, Math.min(1, (dropScore * 0.6) + (greyScore * 0.4)));
+
+    if (this.done) return null;
+    if (lumDropped && colourGreyed) {
+      this.done = true;
+      return 'smoke_detected';
+    }
+
+    return null;
+  }
+
+  // INTENSITY-1 (merge): composite smoke intensity (0-1).
+  intensity(): number { return this.lastIntensity; }
+
+  reset(): void {
+    this.lumHistory = [];
+    this.satHistory = [];
+    this.done = false;
+    this.lastIntensity = 0;
+  }
+}
 
 class HueShiftDetector {
   // Detects browning / caramelisation / Maillard reaction by measuring the
@@ -357,6 +468,8 @@ class HueShiftDetector {
   // beyond the threshold fires 'colour_change' once per cooking session.
   private history: number[] = [];
   private done = false;
+  // INTENSITY-1 (merge): last browning shift magnitude (red-ratio rise).
+  private lastShift = 0;
 
   private avgRGRatio(pixels: Uint8ClampedArray, width: number, height: number): number {
     // Sample the centre 50% of the frame only (top/bottom edges are background)
@@ -376,7 +489,6 @@ class HueShiftDetector {
   }
 
   tick(pixels: Uint8ClampedArray, width: number, height: number): CookingSignal | null {
-    if (this.done) return null;
     const ratio = this.avgRGRatio(pixels, width, height);
     this.history.push(ratio);
     // Need at least 10 samples (≈10 seconds at 1fps) before judging
@@ -385,6 +497,9 @@ class HueShiftDetector {
     if (this.history.length > 30) this.history.shift();
     const first5 = this.history.slice(0, 5).reduce((a, b) => a + b, 0) / 5;
     const last5  = this.history.slice(-5).reduce((a, b) => a + b, 0) / 5;
+    // INTENSITY-1 (merge): browning shift magnitude, live each tick.
+    this.lastShift = Math.max(0, last5 - first5);
+    if (this.done) return null;
     // A shift of >0.04 in red-dominance indicates meaningful browning
     if (last5 - first5 > 0.04) {
       this.done = true;
@@ -393,7 +508,12 @@ class HueShiftDetector {
     return null;
   }
 
-  reset(): void { this.history = []; this.done = false; }
+  // INTENSITY-1 (merge): normalize browning shift against the trigger threshold.
+  intensity(): number {
+    return Math.max(0, Math.min(1, this.lastShift / 0.08));
+  }
+
+  reset(): void { this.history = []; this.done = false; this.lastShift = 0; }
 }
 
 // ─── FrameAnalyser ────────────────────────────────────────────────────────────
@@ -429,8 +549,28 @@ export class FrameAnalyser {
   private warmupComplete = false;
   private onWarmup: (() => void) | null = null;
 
-  // BUG-104: motion callback — wired to PresenceDetector in cooking-session
+  // BUG-104: motion callback — drives user-momentum suppression in cooking-session
   private onMotion: (() => void) | null = null;
+
+  // Fog detection — sustained low-variance frames = fogged lens
+  private onFog: ((isFoggy: boolean) => void) | null = null;
+  private consecutiveFogTicks = 0;
+  private isFoggy             = false;
+
+  // Dim detection — sustained dark_region without rapid_darkening = bad lighting
+  private onDim: ((isDim: boolean) => void) | null = null;
+  private consecutiveDimTicks = 0;
+  private isDim               = false;
+
+  // BUG-2 FIX: smoke callback — SmokeDetector fires 'smoke_detected' but nothing
+  // was ever wired to the dedicated smoke reflex. This callback lets cooking-session
+  // route the smoke signal straight to ReflexEngine.onSmokeDetected() the same way
+  // fog/dim are routed. The signal still also flows into the risk pipeline as before.
+  private onSmoke: (() => void) | null = null;
+
+  // FEATURE #6: darkening-rate callback. Fires every tick with the current
+  // darkening trend so CookingStateEngine can update burn_risk + wording.
+  private onDarkening: ((trend: 'stable' | 'rising' | 'rapid') => void) | null = null;
 
   private constructor() {}
 
@@ -455,10 +595,32 @@ export class FrameAnalyser {
     this.onWarmup = fn;
   }
 
-  // BUG-104: cooking-session wires this to PresenceDetector.onFrameMotion()
+  // BUG-104: cooking-session wires this to the user-momentum signal
   // so that cooking motion keeps the user 'active' without voice commands
   setMotionCallback(fn: () => void): void {
     this.onMotion = fn;
+  }
+
+  // Fog detection: fires true when lens appears fogged, false when cleared
+  setFogCallback(fn: (isFoggy: boolean) => void): void {
+    this.onFog = fn;
+  }
+
+  // Dim detection: fires true when kitchen is too dark, false when adequate
+  setDimCallback(fn: (isDim: boolean) => void): void {
+    this.onDim = fn;
+  }
+
+  // BUG-2 FIX: smoke detection — fires (no args) when SmokeDetector reports
+  // smoke this tick. cooking-session wires this to ReflexEngine.onSmokeDetected().
+  setSmokeCallback(fn: () => void): void {
+    this.onSmoke = fn;
+  }
+
+  // FEATURE #6: darkening-rate — fires each tick with the current trend.
+  // cooking-session wires this to CookingStateEngine.onDarkeningRate().
+  setDarkeningCallback(fn: (trend: 'stable' | 'rising' | 'rapid') => void): void {
+    this.onDarkening = fn;
   }
 
   start(): void {
@@ -520,14 +682,40 @@ export class FrameAnalyser {
 
     try {
       this.snapshotInProgress = true;
-      const snapshot = await (camera as any).takeSnapshot({
-        quality,
-        skipMetadata: true,
-      });
 
-      const uri = snapshot.path.startsWith('file://')
-        ? snapshot.path
-        : `file://${snapshot.path}`;
+      // BUG-103 / P1-1: takeSnapshot() is the fast path, but it throws on some
+      // Android devices (snapshot unsupported). Previously that threw straight
+      // to the outer catch and returned null on EVERY tick — capture, the
+      // detectors, and the ingredient watch all went permanently dead. Now we
+      // fall back to takePhoto() so capture keeps working. Everything after this
+      // (file read, delete, base64) is unchanged and shared by both paths.
+      let path: string | null = null;
+      try {
+        const snapshot = await (camera as any).takeSnapshot({
+          quality,
+          skipMetadata: true,
+        });
+        path = snapshot?.path ?? null;
+      } catch (snapErr) {
+        console.warn('[FrameAnalyser] takeSnapshot failed, falling back to takePhoto:', snapErr);
+        try {
+          const photo = await (camera as any).takePhoto({
+            qualityPrioritization: 'speed',
+            flash: 'off',
+            enableShutterSound: false,
+          });
+          path = photo?.path ?? null;
+        } catch (photoErr) {
+          console.warn('[FrameAnalyser] takePhoto fallback also failed:', photoErr);
+          return null;
+        }
+      }
+
+      if (!path) return null;
+
+      const uri = path.startsWith('file://')
+        ? path
+        : `file://${path}`;
 
       const base64 = await FileSystem.readAsStringAsync(uri, {
         encoding: FileSystem.EncodingType.Base64,
@@ -571,7 +759,7 @@ export class FrameAnalyser {
       }
     }
 
-    let decoded: { width: number; height: number; data: Buffer };
+    let decoded: { width: number; height: number; data: Uint8Array };
     try {
       decoded = jpeg.decode(bytes, { useTArray: true, formatAsRGBA: true });
     } catch (decodeErr) {
@@ -639,8 +827,6 @@ export class FrameAnalyser {
     const bubSignal   = this.bub.tick(pixels, this.prevPixels, total);
     const edgeSignal  = this.edge.tick(pixels, width, height);
     const steamSignal = this.steam.tick(pixels, width, height);
-    // SmokeDetector — fires 'smoke_detected' when rapid luminance drop + low
-    // saturation detected together, which is the visual signature of cooking smoke.
     const smokeSignal = this.smoke.tick(pixels);
 
     if (lumSignal)   tickSignals.add(lumSignal);
@@ -649,20 +835,121 @@ export class FrameAnalyser {
     if (bubSignal)   tickSignals.add(bubSignal);
     if (edgeSignal)  tickSignals.add(edgeSignal);
     if (steamSignal) tickSignals.add(steamSignal);
+    // P1-2: smoke is intentionally SUPPRESSED. The detector still runs, but its
+    // signal is NOT added to tickSignals (so it never reaches fusion → never
+    // affects phase/risk → never reaches the model) and never fires the reflex
+    // (so it is never spoken). The camera heuristic (darker + less saturated)
+    // isn't reliable enough to claim "something is burning". We log suppressed
+    // fires for diagnostics only — useful when reviewing a session trace.
     if (hueSignal)   tickSignals.add(hueSignal);
-    if (smokeSignal) tickSignals.add(smokeSignal);
 
-    // BUG-104: fire motion callback so PresenceDetector knows user is at the stove
+    // P0-3/instrumentation: record what the detectors saw this tick (only when
+    // something fired — keeps the cooking loop and trace volume light).
+    if (tickSignals.size > 0) {
+      sessionLogger.log('detector', { signals: Array.from(tickSignals) });
+    }
+
+    // P1-2: smoke suppressed — diagnostics only, no propagation, no speech.
+    if (smokeSignal === 'smoke_detected') {
+      sessionLogger.log('smoke_suppressed', { intensity: this.smoke.intensity() });
+    }
+
+    // FEATURE #6: report the current darkening trend every tick so burn_risk
+    // and the AI's wording stay current ("darkening rapidly" vs "dark").
+    if (this.onDarkening) {
+      this.onDarkening(this.lum.getDarkeningTrend());
+    }
+
+    // BUG-104: fire motion callback so we know the user is actively at the stove
     if (motSignal === 'motion_started' || motSignal === 'motion_stopped') {
       this.onMotion?.();
     }
 
+    // ── Fog detection (lens fogged from steam) ─────────────────────────────
+    // Compute full-frame luminance variance. A fogged lens produces very
+    // uniform, low-contrast images — variance drops far below normal scenes.
+    if (this.onFog) {
+      let sumLum = 0;
+      let sumLum2 = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const l = luminance(pixels[i], pixels[i + 1], pixels[i + 2]);
+        sumLum  += l;
+        sumLum2 += l * l;
+      }
+      const meanLum    = sumLum / total;
+      const varianceLum = (sumLum2 / total) - (meanLum * meanLum);
+
+      if (varianceLum < FOG_VARIANCE_THRESHOLD) {
+        this.consecutiveFogTicks++;
+        if (!this.isFoggy && this.consecutiveFogTicks >= FOG_SUSTAINED_TICKS) {
+          this.isFoggy = true;
+          this.onFog(true);
+          console.log('[FrameAnalyser] lens fog detected (variance:', varianceLum.toFixed(1), ')');
+        }
+      } else {
+        if (this.isFoggy) {
+          this.isFoggy = false;
+          this.consecutiveFogTicks = 0;
+          this.onFog(false);
+          console.log('[FrameAnalyser] lens fog cleared');
+        } else {
+          this.consecutiveFogTicks = 0;
+        }
+      }
+    }
+
+    // ── Dim detection (kitchen too dark) ────────────────────────────────────
+    // dark_region fires when 50%+ pixels are very dark. If it sustains for
+    // 10+ ticks WITHOUT rapid_darkening (which means burning, not lighting),
+    // the kitchen is genuinely too dim and the user should add light.
+    if (this.onDim) {
+      // BUG-19 FIX: the second clause (lumSignal !== 'rapid_darkening') was
+      // always true when the first clause held, since lumSignal is a single
+      // value. dark_region and rapid_darkening are mutually exclusive returns
+      // from LuminanceDetector, so checking dark_region alone is sufficient.
+      if (lumSignal === 'dark_region') {
+        this.consecutiveDimTicks++;
+        if (!this.isDim && this.consecutiveDimTicks >= 10) {
+          this.isDim = true;
+          this.onDim(true);
+          console.log('[FrameAnalyser] dim environment detected');
+        }
+      } else {
+        if (this.isDim) {
+          this.isDim = false;
+          this.consecutiveDimTicks = 0;
+          this.onDim(false);
+          console.log('[FrameAnalyser] lighting adequate');
+        } else {
+          this.consecutiveDimTicks = 0;
+        }
+      }
+    }
+
     this.prevPixels = pixels;
+
+    // INTENSITY-1 (merge): assemble per-detector intensity readings (0-1) and
+    // pass them to the fusion engine as the 3rd arg. The fusion engine builds
+    // trend (rapidly_increasing/…) + delta_5s from these across its rolling
+    // buffer, and exposes them as signal_readings for the LLM payload. Keys are
+    // stable, human-readable names the prompt references. This is the contextual
+    // signal layer ("steam rapidly_increasing → reduce heat") that lets Solis
+    // reason about trajectory rather than just the current phase.
+    const intensities = new Map<string, number>();
+    intensities.set('darkening', this.lum.intensity());
+    intensities.set('motion',    this.mot.intensity());
+    intensities.set('oil_shimmer', this.shim.intensity());
+    intensities.set('bubbling',  this.bub.intensity());
+    intensities.set('crust',     this.edge.intensity());
+    intensities.set('steam',     this.steam.intensity());
+    // P1-2: smoke intentionally omitted — it must not reach the model's
+    // signal_readings (see suppression note in tick()).
+    intensities.set('browning',  this.hue.intensity());
 
     // BUG-98: pass frameData directly to tick() so it's atomically bundled
     // with the signals. setLastFrame() + tick() was a race condition.
     const frameData = tickSignals.size > 0 ? base64 : null;
-    CookingStateFusionEngine.getInstance().tick(tickSignals, frameData ?? undefined);
+    CookingStateFusionEngine.getInstance().tick(tickSignals, frameData ?? undefined, intensities);
   }
 
   // ── Centre region sampling ─────────────────────────────────────────────────
@@ -738,5 +1025,9 @@ export class FrameAnalyser {
     this.consecutiveShakeTicks = 0;
     this.isShaking             = false;
     this.snapshotInProgress    = false;
+    this.consecutiveFogTicks   = 0;
+    this.isFoggy               = false;
+    this.consecutiveDimTicks   = 0;
+    this.isDim                 = false;
   }
 }

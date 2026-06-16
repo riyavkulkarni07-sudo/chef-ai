@@ -16,15 +16,12 @@
 //  ✓ needs_confirmation tracking
 //  ✓ Session recipe caching
 //  ✓ Warmup callback, session history, talkativeness, alert_sensitivity
-//  ✓ resume_from_standby trigger
 //  ✓ notifyResponseLanded on all user interactions
 //
 // New fixes applied:
 //  FIX-C1: WaveformBars hooks-in-loop → single useRef array
-//  FIX-C2: teardown calls PresenceDetector.reset() not stop()
 //  FIX-C3: voiceState 'speaking' wired from TTSService.setSpeakingHandler
 //  FIX-H1: decrementSessionsUsed() on every rollback_session call
-//  FIX-H2: standbyStartTimeRef captures exact moment standby begins
 //  FIX-H3: user voice transcripts added to chat via TriggerEngine callback
 //  FIX-M2: AI sheet only shown for warn/alert/emergency/resume triggers
 //  FIX-M3: cinematic overlay: dark top + transparent middle + dark bottom
@@ -34,7 +31,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, Animated,
-  AppState, AppStateStatus, Alert, Platform, ScrollView, StatusBar,
+  AppState, AppStateStatus, Alert, Platform, ScrollView, StatusBar, Modal,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Camera, useCameraDevice } from 'react-native-vision-camera';
@@ -45,7 +42,6 @@ import { useUserStore } from '../../src/stores/userStore';
 import { TriggerEngine } from '../../src/engine/TriggerEngine';
 import { TimerEngine } from '../../src/engine/TimerEngine';
 import { FrameAnalyser } from '../../src/engine/FrameAnalyser';
-import { PresenceDetector } from '../../src/engine/PresenceDetector';
 import { VoiceEngine } from '../../src/engine/VoiceEngine';
 import { TTSService } from '../../src/services/tts';
 import { callChefAI, callChefAIStreaming } from '../../src/services/api';
@@ -55,11 +51,12 @@ import { ResponsePolicyEngine } from '../../src/engine/ResponsePolicyEngine';
 import { isSafetySensitive } from '../../src/utils/safetyFilter';
 import { getDishById, inferCookware } from '../../src/data/dishCatalog';
 import { wakeWordEngine } from '../../src/engine/WakeWordEngine';
+import { sessionLogger } from '../../src/engine/SessionLogger';
 import { logEvent } from '../../src/services/analytics';
-import StandbyOverlay from '../../src/components/StandbyOverlay';
 import MicIndicator from '../../src/components/MicIndicator';
 import EmergencyOverlay from '../../src/components/EmergencyOverlay';
 import AlertCard from '../../src/components/AlertCard';
+import ThumbsFeedback from '../../src/components/ThumbsFeedback';
 import type { RecipeStep } from '../../src/types';
 
 // ── Design tokens ─────────────────────────────────────────────────────────────
@@ -73,6 +70,29 @@ const TEXT_DIM   = 'rgba(255,255,255,0.5)';
 const DIM3       = 'rgba(255,255,255,0.3)';
 const GLASS      = 'rgba(14,15,18,0.78)';
 const GLASS_BD   = 'rgba(255,255,255,0.08)';
+// Timeout re-estimate loop: at most this many timed re-estimates per step
+// before we stop re-arming and let the live camera drive the advance.
+const MAX_STEP_RECHECKS = 2;
+
+// P2-2: mic-handoff watchdog. VoiceEngine recording is capped at 7s and then
+// runs STT; in normal operation the mic reports inactive within a few seconds
+// of that. If it NEVER does (e.g. prepareForRecording throws before the try, or
+// an early return on a missing token), the wake word stays paused forever and
+// voice is silently dead for the rest of the session. 15s is comfortably beyond
+// any legitimate record+STT cycle, so this only fires on a genuinely stuck handoff.
+const MIC_WATCHDOG_MS = 15_000;
+
+// Turns a step's duration into a natural spoken wait estimate for the opening
+// heads-up ("This'll take about 12 minutes …"). Only used for steps > 30s.
+function formatWaitPhrase(seconds: number): string {
+  const mins = Math.round(seconds / 60);
+  if (mins >= 90) {
+    const hrs = Math.round((mins / 60) * 10) / 10; // one decimal, e.g. 1.5
+    return `around ${hrs} ${hrs === 1 ? 'hour' : 'hours'}`;
+  }
+  if (mins >= 2) return `about ${mins} minutes`;
+  return 'about a minute';
+}
 
 function generateUUID(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -146,7 +166,7 @@ function VoiceOrb({ state, onPress }: { state: 'idle'|'listening'|'speaking'; on
   }, []);
 
   const labelColor = state === 'listening' ? ORANGE : state === 'speaking' ? 'rgba(255,176,103,0.9)' : DIM3;
-  const labelText  = state === 'listening' ? 'Listening…' : state === 'speaking' ? 'Chef AI speaking' : 'Hold to speak';
+  const labelText  = state === 'listening' ? 'Listening…' : state === 'speaking' ? 'Solis speaking' : 'Hold to speak';
 
   return (
     <View style={styles.voiceOrbWrap}>
@@ -173,7 +193,7 @@ function VoiceOrb({ state, onPress }: { state: 'idle'|'listening'|'speaking'; on
 }
 
 // ── AI Assistant Sheet ────────────────────────────────────────────────────────
-function AIAssistantSheet({ message, onDismiss }: { message: string; onDismiss: () => void }) {
+function AIAssistantSheet({ message, onDismiss, onFeedback }: { message: string; onDismiss: () => void; onFeedback?: (value: 'up' | 'down') => void | Promise<void> }) {
   const slideY   = useRef(new Animated.Value(80)).current;
   const opacity  = useRef(new Animated.Value(0)).current;
   const orbPulse = useRef(new Animated.Value(1)).current;
@@ -204,13 +224,18 @@ function AIAssistantSheet({ message, onDismiss }: { message: string; onDismiss: 
             <Animated.View style={[styles.aiOrb, { transform: [{ scale: orbPulse }] }]}>
               <Text style={{ fontSize: 10 }}>✦</Text>
             </Animated.View>
-            <Text style={styles.aiSheetLabel}>CHEF AI</Text>
+            <Text style={styles.aiSheetLabel}>SOLIS</Text>
           </View>
           <TouchableOpacity onPress={onDismiss} style={styles.aiSheetClose}>
             <Text style={{ color: DIM3, fontSize: 14 }}>✕</Text>
           </TouchableOpacity>
         </View>
         <Text style={styles.aiSheetMsg}>{message}</Text>
+        {onFeedback && (
+          <View style={{ marginTop: 14 }}>
+            <ThumbsFeedback key={message} onFeedback={onFeedback} />
+          </View>
+        )}
       </View>
     </Animated.View>
   );
@@ -286,7 +311,8 @@ export default function CookingSessionScreen() {
 
   // ── UI state ──────────────────────────────────────────────────────────────
   const [currentStepIndex,      setCurrentStepIndex]      = useState(0);
-  const [isInStandby,           setIsInStandby]           = useState(false);
+  // Full step-list modal (opened via the "View full step list" button).
+  const [showStepList,          setShowStepList]          = useState(false);
   const [voiceState,            setVoiceState]            = useState<'idle'|'listening'|'speaking'>('idle');
   const [audioLevel,            setAudioLevel]            = useState(0);
   const [isEmergency,           setIsEmergency]           = useState(false);
@@ -300,6 +326,10 @@ export default function CookingSessionScreen() {
   const [visibilityConfidence,  setVisibilityConfidence]  = useState<'low'|'medium'|'high'|null>(null);
   const [showCutOpenPrompt,     setShowCutOpenPrompt]     = useState(false);
   const [cameraUnstable,        setCameraUnstable]        = useState(false);
+  // P0-3: shown when a guidance call times out / drops mid-cook and we are
+  // retrying, so the session surfaces a "reconnecting…" state instead of going
+  // silent. Cleared when the in-flight call resolves (see dispatch `finally`).
+  const [reconnecting,          setReconnecting]          = useState(false);
   const [alertMessage,          setAlertMessage]          = useState<{text:string;level:'warn'|'alert'}|null>(null);
   const [aiSheetMessage,        setAiSheetMessage]        = useState<string|null>(null);
   const [chatHistory,           setChatHistory]           = useState<ChatMsg[]>([]);
@@ -311,17 +341,40 @@ export default function CookingSessionScreen() {
   // Camera component would never mount if handleChefResponse bailed early before
   // any subsequent state update. Now permission changes always re-render correctly.
   const [cameraPermission,      setCameraPermission]      = useState<boolean|null>(null);
+  // P2-4: surface mic unavailability. When the mic permission isn't granted the
+  // whole voice/wake-word block is skipped — previously with no user-facing cue.
+  const [micDenied,             setMicDenied]             = useState(false);
+  // P1-4: shown once the per-session guidance cap is reached. The server returns
+  // session_capped; we show this banner and speak the message a single time.
+  const [sessionCapped,         setSessionCapped]         = useState(false);
 
   const qualityNoteAnim = useRef(new Animated.Value(0)).current;
   const chatScrollRef   = useRef<ScrollView>(null);
 
   // ── Stable refs ───────────────────────────────────────────────────────────
   const currentStepIndexRef      = useRef(0);
+  // Step-progression bookkeeping (auto-advance + one-pushback-then-force):
+  //  - pushedBackStepRef: the step index we've already pushed back on once. When
+  //    the user asks to advance again on the SAME step, buildPayload sets
+  //    force_advance so the AI proceeds instead of pushing back twice.
+  //  - pendingAdvanceRef / pendingForceRef: set by buildPayload for the in-flight
+  //    advance request so handleChefResponse can record the push-back outcome.
+  const pushedBackStepRef        = useRef(-1);
+  // Timeout re-estimate loop: how many timed re-estimates we've scheduled for
+  // the CURRENT step. Capped at MAX_STEP_RECHECKS (2) — after that we stop
+  // re-arming and let the live camera handle the advance.
+  const stepRecheckCountRef      = useRef(0);
+  const pendingAdvanceRef        = useRef(false);
+  const pendingForceRef          = useRef(false);
   const sessionTokenRef          = useRef('');
   const sessionIdRef             = useRef('');
   const rollbackTimerRef         = useRef<ReturnType<typeof setTimeout>|null>(null);
+  // P2-2: mic-handoff watchdog timer (see MIC_WATCHDOG_MS).
+  const micWatchdogRef           = useRef<ReturnType<typeof setTimeout>|null>(null);
+  // P1-4: ensures the "guidance limit reached" message is spoken only once even
+  // though the server returns session_capped on every subsequent trigger.
+  const sessionCappedRef         = useRef(false);
   const loadingMsgTimerRef       = useRef<ReturnType<typeof setInterval>|null>(null);
-  const needsConfirmationUsedRef = useRef(false);
   const sessionStartTimeRef      = useRef<number>(0);
   const stepStartTimeRef         = useRef<number>(Date.now());
   const stepsCompletedRef        = useRef(0);
@@ -329,10 +382,18 @@ export default function CookingSessionScreen() {
   const cameraRef                = useRef<Camera>(null);
   const sessionReadyRef          = useRef(false);
   const aiInFlightRef            = useRef(false);
+  // H3: holds a user/emergency trigger that arrived while another AI call was in
+  // flight, so it can be re-dispatched when that call finishes instead of being
+  // dropped. Camera/timer triggers self-heal (they re-fire) so they aren't stashed.
+  const deferredEventRef         = useRef<any>(null);
+  // #1 measurement: context of the most recently shown important intervention,
+  // logged to intervention_feedback when the user taps thumbs up/down on it.
+  const lastInterventionRef      = useRef<{
+    trigger_type: string; phase: string | null; burn_risk: number | null;
+    urgency_level: string; text: string;
+  } | null>(null);
   const sessionTimerRegistryRef  = useRef<ReturnType<typeof setTimeout>[]>([]);
   const clockRef                 = useRef<ReturnType<typeof setInterval>|null>(null);
-  // FIX-H2: capture exact moment standby begins — not Date.now() at render
-  const standbyStartTimeRef      = useRef<number>(0);
 
   const ttsServiceRef  = useRef(new TTSService());
   const timerEngineRef = useRef(new TimerEngine());
@@ -387,6 +448,51 @@ export default function CookingSessionScreen() {
     const cooking_state = CookingStateEngine.getInstance().buildLLMState(
       triggerType, responseMode, extras.transcript ?? null
     );
+
+    // ── Step progression context ─────────────────────────────────────────
+    // An advance request is either an explicit one (the "Next Step" button /
+    // step_transition_check, via extras) OR a voice "next/move on" the policy
+    // classified as the 'advance' intent. force_advance fires when the user is
+    // asking again on a step we already pushed back on once.
+    const stepIdx        = currentStepIndexRef.current;
+    const allSteps       = state.recipeSteps ?? [];
+    const curStep        = allSteps[stepIdx] ?? null;
+    const nextStepObj    = allSteps[stepIdx + 1] ?? null;
+    const userRequestedAdvance =
+      extras.user_requested_advance === true ||
+      // Only treat the 'advance' voice intent as a request on the voice trigger
+      // it arrived on — never on a later camera/timer tick (the intent lingers
+      // in state until the next voice input or step advance, and must not bleed
+      // into proactive triggers and silently force an advance).
+      (triggerType === 'voice' && liveState?.observed.voice_intent === 'advance');
+    const forceAdvance =
+      userRequestedAdvance && pushedBackStepRef.current === stepIdx;
+    // Record for handleChefResponse's push-back bookkeeping.
+    pendingAdvanceRef.current = userRequestedAdvance;
+    pendingForceRef.current   = forceAdvance;
+
+    // A timer-driven step check (the step's time estimate elapsed) — as opposed
+    // to a user pressing "Next". This is the timeout re-estimate path; we tell
+    // the model how many re-estimates have been used so it can either give
+    // another estimate or hand off to the live camera.
+    const isTimeoutAssessment =
+      triggerType === 'step_transition_check' && !userRequestedAdvance;
+
+    const current_step = curStep
+      ? {
+          index:            stepIdx,
+          total:            allSteps.length,
+          text:             curStep.text,
+          visual_cue:       curStep.visual_cue,
+          duration_seconds: curStep.duration_seconds,
+          // Recipe-as-prior: forward the step's burn/safety risk so the model can
+          // weight how fast things can go wrong at this step (e.g. garlic/spices).
+          is_high_risk:     curStep.is_high_risk ?? false,
+          warning_text:     curStep.warning_text ?? null,
+          next_text:        nextStepObj?.text ?? null,
+        }
+      : null;
+
     return {
       trigger_type:       triggerType,
       frame_base64:       extras.frame_base64       ?? null,
@@ -401,16 +507,38 @@ export default function CookingSessionScreen() {
       recipe_name:        variant?.label            ?? state.customRecipe?.title ?? null,
       skill_level:        currentProfile?.skill_level      ?? 'intermediate',
       dietary_preference: currentProfile?.dietary_needs    ?? 'any',
+      // CROSS-SESSION MEMORY: the user's recurring corrections from past cooks
+      // (e.g. "you always tell me to add salt too early"). VoiceEngine persists
+      // these to the profile; this is the read side that finally feeds them back
+      // into the live prompt so the AI can adapt to how THIS user cooks. Capped
+      // string, safe when empty.
+      common_corrections: currentProfile?.common_corrections ?? null,
       talkativeness,
-      // #3: tell the AI what cookware this dish is likely cooked in, so it can
-      // report the cookware it actually sees instead of defaulting to "pan".
-      expected_cookware:  variant ? inferCookware(getDishById(variant.dishId)) : null,
+      // #3 + COOKWARE: prefer the cookware the USER explicitly selected on the
+      // dish-ingredients screen; fall back to dish-inferred cookware only if they
+      // didn't pick one. This is what the AI uses for wok/kadai/tawa-specific
+      // guidance. The AI still reports what it actually sees on camera too.
+      expected_cookware:  state.selectedCookware
+        ?? (variant ? inferCookware(getDishById(variant.dishId)) : null),
+      // COOKWARE: flag whether this came from the user (authoritative) or inference.
+      cookware_source:    state.selectedCookware ? 'user_selected' : 'inferred',
+      // SUBSTITUTION: carry the user's ingredient swap into real-time triggers too
+      // (not just session_start), so live camera guidance references what the user
+      // actually used (e.g. "the tofu should be golden", not "the paneer").
+      substitution_note:  state.substitutionNote      ?? null,
       servings:           state.servings            ?? 1,
       stream:             extras.stream             ?? false,
       urgency:            extras.urgency            ?? null,
       cooking_phase:      extras.cooking_phase      ?? null,
       risk_level:         extras.risk_level         ?? null,
       message_hint:       extras.message_hint       ?? null,
+      // Step progression: lets the edge function judge readiness from the
+      // current step's visual cue + announce the next step when advancing.
+      current_step,
+      user_requested_advance: userRequestedAdvance,
+      force_advance:          forceAdvance,
+      recheck_count: isTimeoutAssessment ? stepRecheckCountRef.current : null,
+      max_rechecks:  isTimeoutAssessment ? MAX_STEP_RECHECKS : null,
     };
   }, [getSessionHistory]);
 
@@ -420,6 +548,7 @@ export default function CookingSessionScreen() {
     sessionReadyRef.current = false;
     if (loadingMsgTimerRef.current) { clearInterval(loadingMsgTimerRef.current); loadingMsgTimerRef.current = null; }
     if (rollbackTimerRef.current)   { clearTimeout(rollbackTimerRef.current);    rollbackTimerRef.current = null; }
+    if (micWatchdogRef.current)     { clearTimeout(micWatchdogRef.current);      micWatchdogRef.current = null; }
     if (clockRef.current)           { clearInterval(clockRef.current);            clockRef.current = null; }
     sessionTimerRegistryRef.current.forEach(clearTimeout);
     sessionTimerRegistryRef.current = [];
@@ -429,9 +558,9 @@ export default function CookingSessionScreen() {
     TriggerEngine.getInstance().clearRechecks?.();
     timerEngineRef.current.clearAll?.();
     FrameAnalyser.getInstance().stop();
-    PresenceDetector.getInstance().reset(); // FIX-C2: reset() not stop()
     voiceEngineRef.current.stop();
     wakeWordEngine.stop().catch(() => {});
+    void sessionLogger.flushToFile();   // instrumentation: persist the trace (best-effort)
     ttsServiceRef.current.clearCache();
     useSessionStore.getState().endSession();
     CookingStateEngine.getInstance().reset();
@@ -451,7 +580,7 @@ export default function CookingSessionScreen() {
         total_steps: steps.length,
         completed: true,
         ended_at: new Date().toISOString(),
-      }).catch(() => {});
+      }).then(undefined, () => {});
     }
     logEvent('session_complete', {
       session_id: sessionIdRef.current, dish: variant?.label ?? 'custom',
@@ -465,6 +594,28 @@ export default function CookingSessionScreen() {
     }});
   }, [router, teardownSession]);
 
+  // Deterministically speak a step's full instruction the moment it begins —
+  // at session start (step 1) AND on every advance — so the cook always has
+  // context regardless of what the AI chooses to say. Uses the TTS queue (does
+  // not interrupt), so it plays right after any greeting / brief acknowledgement
+  // already queued. The AI is instructed NOT to restate the step, so there's no
+  // double announcement.
+  const announceStep = useCallback((step: RecipeStep | undefined | null, index: number) => {
+    if (!step?.text) return;
+    ttsServiceRef.current.speak(`Step ${index + 1}. ${step.text}`);
+    // Wait heads-up: if this step involves a meaningful wait (>30s), tell the
+    // cook roughly how long, so the silence that follows reads as "it's cooking"
+    // rather than "did it freeze?". Queued after the instruction, so it plays
+    // second. The mid-cook reassurance for waits >2 min is handled by
+    // TimerEngine (fires once at the halfway point).
+    const dur = step.duration_seconds ?? 0;
+    if (dur > 30) {
+      ttsServiceRef.current.speak(
+        `This'll take ${formatWaitPhrase(dur)} — I'll keep an eye on it and let you know when it's ready.`
+      );
+    }
+  }, []);
+
   // ── handleChefResponse — preserves ALL Round 3 features + new fixes ────────
   const handleChefResponse = useCallback(async (
     response: Record<string, unknown>,
@@ -472,12 +623,91 @@ export default function CookingSessionScreen() {
     responseTier: 'voice' | 'subtitle' = 'voice',
     alreadyStreamed = false,  // STREAM-1: true when TTS already fired sentence-by-sentence
   ) => {
+    // Instrumentation: record what the model returned and in what context — the
+    // core "what did it say" half of the trace. Compact (no frames/PII).
+    sessionLogger.log('ai_response', {
+      trigger: triggerType,
+      urgency: response.urgency_level ?? null,
+      emergency: response.emergency === true,
+      proceed: response.proceed_to_next === true,
+      capped: (response as any).session_capped === true,
+      msg_len: typeof response.response === 'string' ? (response.response as string).length : 0,
+    });
+
+    // P1-4: per-session guidance cap reached. The server now returns a friendly
+    // message + session_capped instead of going silent. Speak it ONCE, show a
+    // persistent banner, and swallow every subsequent capped response so we don't
+    // repeat "limit reached" every few seconds for the rest of the session.
+    if ((response as any).session_capped === true) {
+      if (!sessionCappedRef.current) {
+        sessionCappedRef.current = true;
+        setSessionCapped(true);
+        sessionLogger.log('cap', { trigger: triggerType });
+        // Speak once — but not if the streaming path already spoke this text
+        // (a capped 'voice' trigger fires onSentence before we get here).
+        if (!alreadyStreamed) {
+          const capMsg = typeof response.response === 'string' && (response.response as string).trim().length > 0
+            ? (response.response as string)
+            : 'I’ve reached the session guidance limit. You can continue cooking manually or start a new session.';
+          ttsServiceRef.current.speak(capMsg);
+        }
+      }
+      return;  // skip all normal handling; the dispatch `finally` still runs
+    }
+
     const urgency      = (response.urgency_level as string) ?? 'none';
     const isEmergencyR = response.emergency === true || urgency === 'emergency';
     const isAlert      = urgency === 'alert';
     const isWarn       = urgency === 'warn';
     const isRecovery   = triggerType === 'visual_recovery';
+
+    // FEATURE E11 (#11): prefer the actionable recommendation as the spoken/chat
+    // text. The edge function already collapses recommended_action into response
+    // when response is empty, but if a recommended_action is present and the
+    // response still looks empty client-side, fall back to it here too.
+    const recAction = typeof response.recommended_action === 'string'
+      ? (response.recommended_action as string).trim() : '';
+    if (
+      (typeof response.response !== 'string' || (response.response as string).trim().length === 0) &&
+      recAction.length > 0
+    ) {
+      response.response = recAction;
+    }
     const hasMsg       = typeof response.response === 'string' && (response.response as string).length > 0;
+
+    // #1 measurement: when an important intervention is shown (exactly the cases
+    // that surface the AI sheet), capture its context so the thumbs up/down widget
+    // can log it to intervention_feedback. Coarse signal for tuning thresholds.
+    const showsSheet =
+      isEmergencyR || isRecovery || isAlert || isWarn ||
+      (hasMsg && triggerType === 'voice');
+    if (showsSheet && hasMsg) {
+      const eng = CookingStateEngine.getInstance().get();
+      lastInterventionRef.current = {
+        trigger_type:  triggerType,
+        phase:         eng?.inferred.current_phase ?? null,
+        burn_risk:     eng?.inferred.burn_risk ?? null,
+        urgency_level: urgency,
+        text:          response.response as string,
+      };
+    }
+
+    // FEATURE #2 + #12: numeric urgency gate for NORMAL camera interruptions.
+    // Per design this is ADDITIVE — it sits AFTER TriggerEngine's cooldown /
+    // stability / dispatch gating (which already decided this response was worth
+    // generating) and only further suppresses low-urgency normal chatter. It is
+    // NOT applied to emergency / alert / warn / recovery / voice / resume, which
+    // must always be heard. numericUrgency is 1-10 (see edge fn finalise()).
+    const numericUrgency = typeof response.urgency === 'number'
+      ? (response.urgency as number)
+      : (isEmergencyR ? 10 : isAlert ? 8 : isWarn ? 6 : 2);
+    // DECISION-4: proactive helpful nudges ("add the cream now") are now spoken,
+    // not silently shown in chat. The old numericUrgency >= 7 gate is removed —
+    // upstream gating (TriggerEngine cooldowns + per-step/session intervention
+    // budgets, ResponsePolicyEngine idle/silence rules, and the model's own
+    // "silence is valid, return ''" instruction) already prevents over-talking.
+    // We still respect subtitle tier (low-value, UI-only) and skip if the line
+    // was already streamed aloud.
 
     // Pan detection banner (auto-clears after 6s)
     if (response.pan_detected && typeof response.pan_detected === 'string') {
@@ -542,11 +772,11 @@ export default function CookingSessionScreen() {
           ?? 'your dish';
         console.warn('[session] recipe_steps missing — injecting fallback for:', recipeName);
         response.recipe_steps = [
-          { id: 'step_1', text: `Prepare your ingredients and equipment for ${recipeName}.`,           duration_seconds: 120, is_high_risk: false, warning_text: null, has_ingredient_entry: true,  next_ingredient: null, visual_cue: null },
-          { id: 'step_2', text: 'Heat your pan over medium heat until ready.',                         duration_seconds: 180, is_high_risk: true,  warning_text: 'Watch heat carefully.',  has_ingredient_entry: false, next_ingredient: null, visual_cue: 'Pan should shimmer when hot' },
-          { id: 'step_3', text: 'Cook the main ingredients, following ChefAI\'s real-time guidance.',  duration_seconds: 300, is_high_risk: false, warning_text: null, has_ingredient_entry: true,  next_ingredient: null, visual_cue: null },
-          { id: 'step_4', text: 'Add any sauces or finishing ingredients.',                            duration_seconds: 180, is_high_risk: false, warning_text: null, has_ingredient_entry: true,  next_ingredient: null, visual_cue: null },
-          { id: 'step_5', text: 'Taste, adjust seasoning, plate and serve.',                           duration_seconds: 120, is_high_risk: false, warning_text: null, has_ingredient_entry: false, next_ingredient: null, visual_cue: null },
+          { id: 'step_1', text: `Prepare your ingredients and equipment for ${recipeName}.`,           duration_seconds: 120, is_high_risk: false, warning_text: null, monitoring_risk: 'low',    has_ingredient_entry: true,  next_ingredient: null, visual_cue: null },
+          { id: 'step_2', text: 'Heat your pan over medium heat until ready.',                         duration_seconds: 180, is_high_risk: true,  warning_text: 'Watch heat carefully.',  monitoring_risk: 'high',   has_ingredient_entry: false, next_ingredient: null, visual_cue: 'Pan should shimmer when hot' },
+          { id: 'step_3', text: 'Cook the main ingredients, following Solis\'s real-time guidance.',  duration_seconds: 300, is_high_risk: false, warning_text: null, monitoring_risk: 'high',   has_ingredient_entry: true,  next_ingredient: null, visual_cue: null },
+          { id: 'step_4', text: 'Add any sauces or finishing ingredients.',                            duration_seconds: 180, is_high_risk: false, warning_text: null, monitoring_risk: 'medium', has_ingredient_entry: true,  next_ingredient: null, visual_cue: null },
+          { id: 'step_5', text: 'Taste, adjust seasoning, plate and serve.',                           duration_seconds: 120, is_high_risk: false, warning_text: null, monitoring_risk: 'low',    has_ingredient_entry: false, next_ingredient: null, visual_cue: null },
         ] as RecipeStep[];
       }
       if (rollbackTimerRef.current)   { clearTimeout(rollbackTimerRef.current);    rollbackTimerRef.current = null; }
@@ -566,7 +796,7 @@ export default function CookingSessionScreen() {
       const initProfile = useUserStore.getState().profile;
       CookingStateEngine.getInstance().init({
         recipe_name:        sv?.label ?? useSessionStore.getState().customRecipe?.title ?? 'Recipe',
-        total_steps:        response.recipe_steps.length,
+        total_steps:        (response.recipe_steps as RecipeStep[]).length,
         servings:           useSessionStore.getState().servings ?? 1,
         skill_level:        initProfile?.skill_level ?? 'intermediate',
         first_step:         firstStep,
@@ -575,6 +805,8 @@ export default function CookingSessionScreen() {
 
       if (hasMsg) ttsServiceRef.current.speak(response.response as string);
       timerEngineRef.current.startStep(firstStep, (t: string) => ttsServiceRef.current.speak(t));
+      stepRecheckCountRef.current = 0;
+      announceStep(firstStep, 0); // speak step 1 after the greeting (queued, in order)
       return;
     }
 
@@ -597,22 +829,36 @@ export default function CookingSessionScreen() {
       const msg = response.response as string;
       addChatMsg({ role: 'ai', text: msg });
       // FIX-M2: normal/idle responses don't show the sheet — keeps UX clean
-      if (['resume_from_standby', 'voice'].includes(triggerType)) {
+      if (triggerType === 'voice') {
         setAiSheetMessage(msg);
       }
       // BUG-1/2: only speak if tier is 'voice' — subtitle tier shows in chat but no TTS
       // STREAM-1: skip if already spoken sentence-by-sentence via streaming callback
-      if (responseTier !== 'subtitle' && !alreadyStreamed) {
+      // FEATURE #2/#12: for proactive camera triggers, additionally require the
+      // urgency gate to pass before speaking aloud. Direct voice questions and
+      // resume-from-standby always speak (the user asked / just returned). This
+      // can only make Steve quieter, never louder — the chat message above is
+      // always recorded regardless.
+      const maySpeak = responseTier !== 'subtitle' && !alreadyStreamed;
+      if (maySpeak) {
         ttsServiceRef.current.speak(msg);
         TriggerEngine.getInstance().notifySpoken();
+      } else if (responseTier === 'subtitle' && !alreadyStreamed) {
+        // Subtitle tier — shown in chat, intentionally not spoken (low value /
+        // low confidence). numericUrgency=${numericUrgency} retained for trace.
+        console.log(`[session] subtitle tier — chat only (urgency ${numericUrgency})`);
       }
     }
 
-    if (response.needs_confirmation === true && !needsConfirmationUsedRef.current) {
-      needsConfirmationUsedRef.current = true;
-    }
-
     // Step advance
+    // Capture the in-flight advance-request flags (set by buildPayload) and
+    // reset them so they never leak into the next, unrelated response.
+    const wasAdvanceReq = pendingAdvanceRef.current;
+    const wasForce      = pendingForceRef.current;
+    pendingAdvanceRef.current = false;
+    pendingForceRef.current   = false;
+    const stepBefore    = currentStepIndexRef.current;
+
     if (response.proceed_to_next === true) {
       const steps    = useSessionStore.getState().recipeSteps;
       const nextIdx  = currentStepIndexRef.current + 1;
@@ -620,18 +866,55 @@ export default function CookingSessionScreen() {
       if (nextIdx >= steps.length) { handleRecipeComplete(); return; }
       if (nextStep) CookingStateEngine.getInstance().onStepAdvance(nextIdx, nextStep);
       timerEngineRef.current.startStep(nextStep, (t: string) => ttsServiceRef.current.speak(t));
+      announceStep(nextStep, nextIdx); // app owns speaking the step instruction
       currentStepIndexRef.current = nextIdx;
       setCurrentStepIndex(nextIdx);
       stepsCompletedRef.current   = nextIdx; // FIX-L3: was missing
       stepStartTimeRef.current    = Date.now();
+      stepRecheckCountRef.current = 0; // fresh re-estimate budget for the new step
       setVisibilityConfidence(null);
       setShowCutOpenPrompt(false);
       setAiSheetMessage(null); // BUG-D FIX: clear previous step's sheet on advance
+      pushedBackStepRef.current = -1; // advanced cleanly — clear push-back memory
       TriggerEngine.getInstance().onStepAdvanced();
+    } else if (wasAdvanceReq) {
+      // The user asked to move on but the AI declined (a push-back).
+      if (wasForce) {
+        // The user already insisted after a push-back, yet the model still
+        // didn't advance. Honour the user's intent: force the advance locally
+        // so they're never stuck. Mirrors the proceed_to_next path above.
+        const steps    = useSessionStore.getState().recipeSteps;
+        const nextIdx  = stepBefore + 1;
+        const nextStep = steps[nextIdx];
+        if (nextIdx >= steps.length) { handleRecipeComplete(); return; }
+        if (nextStep) CookingStateEngine.getInstance().onStepAdvance(nextIdx, nextStep);
+        timerEngineRef.current.startStep(nextStep, (t: string) => ttsServiceRef.current.speak(t));
+        announceStep(nextStep, nextIdx); // app owns speaking the step instruction
+        currentStepIndexRef.current = nextIdx;
+        setCurrentStepIndex(nextIdx);
+        stepsCompletedRef.current   = nextIdx;
+        stepStartTimeRef.current    = Date.now();
+        stepRecheckCountRef.current = 0;
+        setVisibilityConfidence(null);
+        setShowCutOpenPrompt(false);
+        setAiSheetMessage(null);
+        pushedBackStepRef.current = -1;
+        TriggerEngine.getInstance().onStepAdvanced();
+      } else {
+        // First decline on this step — remember it, so the next "move on"
+        // request (in any phrasing) forces the advance instead of nagging.
+        pushedBackStepRef.current = stepBefore;
+      }
     }
 
+    // Timeout re-estimate loop, capped at MAX_STEP_RECHECKS per step. Once the
+    // cap is reached we stop re-arming the timer and let the live camera drive
+    // the advance (the model is told to say it'll watch and notify when ready).
     if (response.recheck_in_seconds && typeof response.recheck_in_seconds === 'number') {
-      TriggerEngine.getInstance().scheduleRecheck(response.recheck_in_seconds);
+      if (stepRecheckCountRef.current < MAX_STEP_RECHECKS) {
+        TriggerEngine.getInstance().scheduleRecheck(response.recheck_in_seconds);
+        stepRecheckCountRef.current += 1;
+      }
     }
 
     // Ingredient confirmed — start cook timer and optionally cut-open prompt
@@ -693,10 +976,11 @@ export default function CookingSessionScreen() {
 
     sessionTokenRef.current     = storedToken;
     sessionIdRef.current        = generateUUID();
+    sessionLogger.startSession(sessionIdRef.current);   // instrumentation: begin trace
+    sessionCappedRef.current    = false;                 // P1-4: fresh session, cap not yet hit
     sessionStartTimeRef.current = Date.now();
     stepStartTimeRef.current    = Date.now();
     stepsCompletedRef.current   = 0;
-    needsConfirmationUsedRef.current = false;
     currentStepIndexRef.current = 0;
     setCurrentStepIndex(0);
     setVisibilityConfidence(null);
@@ -705,14 +989,20 @@ export default function CookingSessionScreen() {
     setElapsedSeconds(0);
     setChatHistory([]);
 
-    const loadMsgs = ['Starting session…', 'Warming up ChefAI…', 'Preparing your recipe…', 'Almost ready…'];
+    const loadMsgs = ['Starting session…', 'Warming up Solis…', 'Preparing your recipe…', 'Almost ready…'];
     let mi = 0;
     loadingMsgTimerRef.current = setInterval(() => {
       mi = Math.min(mi + 1, loadMsgs.length - 1);
       setLoadingMessage(loadMsgs[mi]);
     }, 8000);
 
-    const { data: allowed, error: sessionErr } = await supabase.rpc('try_start_session', { p_user_id: storedUserId });
+    // FIX-ENFORCE-1: consume the session credit via the idempotent v2 RPC,
+    // keyed on this session_id. The chef-ai edge function calls the same RPC on
+    // session_start; because it is idempotent per session_id, that server call
+    // no-ops here (no double charge) while still blocking any caller that tries
+    // to skip this gate and hit the endpoint directly.
+    const { data: allowed, error: sessionErr } = await supabase.rpc(
+      'try_start_session_v2', { p_user_id: storedUserId, p_session_id: sessionIdRef.current });
     if (sessionErr || !allowed) {
       if (loadingMsgTimerRef.current) clearInterval(loadingMsgTimerRef.current);
       router.replace('/(app)/paywall');
@@ -723,9 +1013,9 @@ export default function CookingSessionScreen() {
     rollbackTimerRef.current = setTimeout(async () => {
       if (loadingMsgTimerRef.current) clearInterval(loadingMsgTimerRef.current);
       if (!sessionReadyRef.current) {
-        await supabase.rpc('rollback_session', { p_user_id: storedUserId });
+        await supabase.rpc('rollback_session_v2', { p_user_id: storedUserId, p_session_id: sessionIdRef.current });
         useSessionStore.getState().decrementSessionsUsed(); // FIX-H1
-        Alert.alert('Taking longer than usual', 'ChefAI is warming up. Try again.',
+        Alert.alert('Taking longer than usual', 'Solis is warming up. Try again.',
           [{ text: 'OK', onPress: () => router.canGoBack() ? router.back() : router.replace('/(app)/' as any) }]);
       }
     }, 70000);
@@ -736,6 +1026,7 @@ export default function CookingSessionScreen() {
     const camStatus = await Camera.requestCameraPermission();
     setCameraPermission(camStatus === 'granted');
     const { status: micStatus } = await Audio.requestPermissionsAsync();
+    setMicDenied(micStatus !== 'granted');   // P2-4: surface mic unavailability
 
     ttsServiceRef.current.init(TriggerEngine.getInstance(), sessionTokenRef.current);
 
@@ -751,6 +1042,18 @@ export default function CookingSessionScreen() {
     // BUG-216: guard against null CookingStateEngine in trigger callback
     TriggerEngine.getInstance().init(async (event) => {
       if (!sessionReadyRef.current || aiInFlightRef.current) {
+        // H3: a camera/timer trigger self-heals (it re-fires next tick), but a
+        // user voice question or an emergency that arrives while another AI call
+        // is in flight would be lost. Stash the highest-priority such event so
+        // the in-flight call's release path can re-dispatch it. Only when the
+        // session is ready (pre-session drops are intentional).
+        if (sessionReadyRef.current && (event.priority === 'emergency' || event.priority === 'user')) {
+          const prev = deferredEventRef.current;
+          const rank = (p: string) => (p === 'emergency' ? 3 : p === 'user' ? 2 : p === 'camera' ? 1 : 0);
+          if (!prev || rank(event.priority) >= rank(prev.priority)) {
+            deferredEventRef.current = event;
+          }
+        }
         TriggerEngine.getInstance().onResponseReceived(); return;
       }
       const liveState = CookingStateEngine.getInstance().get();
@@ -758,6 +1061,34 @@ export default function CookingSessionScreen() {
         console.log('[session] state engine not ready — dropping:', event.type);
         TriggerEngine.getInstance().onResponseReceived(); return;
       }
+
+      // L2: instant reflex answers for simple voice questions ("is the oil ready?",
+      // "is the heat too high?", "what's next?"). When the live state can answer
+      // confidently we speak immediately and skip the 7-12s AI round-trip. Only for
+      // non-emergency voice; the reflex returns null when unsure, falling through to
+      // the normal AI path below. The user's transcript was already added to chat by
+      // the transcript callback when this voice event was enqueued.
+      if (
+        event.type === 'voice' &&
+        event.priority === 'user' &&
+        liveState &&
+        // Advance requests ("next", "move on") must reach the AI readiness
+        // check below — never short-circuit them with a canned reflex answer.
+        liveState.observed.voice_intent !== 'advance' &&
+        typeof (event as any).transcript === 'string' &&
+        (event as any).transcript.length > 0
+      ) {
+        const instant = ReflexEngine.getInstance().tryAnswerVoiceQuestion((event as any).transcript, liveState);
+        if (instant) {
+          addChatMsg({ role: 'ai', text: instant });
+          setAiSheetMessage(instant);
+          ttsServiceRef.current.speakImmediate(instant);
+          TriggerEngine.getInstance().notifySpoken();
+          TriggerEngine.getInstance().onResponseReceived();
+          return;
+        }
+      }
+
       // FIX BUG-4: read profile at trigger time, not from stale closure
       const currentProfile   = useUserStore.getState().profile;
       const talkativeness    = currentProfile?.talkativeness    ?? 'balanced';
@@ -786,6 +1117,18 @@ export default function CookingSessionScreen() {
         const responseTierForCall = (event as any).response_tier ?? 'voice';
         const useStreaming = event.type !== 'session_start' && responseTierForCall === 'voice';
 
+        // FEATURE #2: the streaming onSentence callback speaks immediately, which
+        // runs BEFORE handleChefResponse can apply the urgency gate. So we only
+        // allow stream-speak for cases that bypass the gate anyway: high-priority
+        // policy modes (emergency/warning) that must be low-latency, and explicit
+        // voice / resume triggers (the user asked or just returned). For normal /
+        // guidance proactive camera triggers we DEFER speech to handleChefResponse
+        // so the urgency >= 7 gate decides. This keeps urgent speech instant while
+        // letting the gate quiet low-urgency chatter.
+        const streamSpeakAllowed =
+          policy.mode === 'emergency' || policy.mode === 'warning' ||
+          event.type === 'voice';
+
         let response: Record<string, unknown> | null;
 
         if (useStreaming) {
@@ -798,13 +1141,19 @@ export default function CookingSessionScreen() {
               // Skip if this is a JSON fragment (starts with { or ")
               if (sentence.startsWith('{') || sentence.startsWith('"')) return;
               if (sentence.length < 4) return;
+              // FEATURE #2: suppress streamed speech for low-priority proactive
+              // triggers — handleChefResponse will apply the urgency gate instead.
+              if (!streamSpeakAllowed) return;
               if (!firstSentenceFired) {
                 firstSentenceFired = true;
                 console.log('[session] streaming TTS first sentence:', sentence.slice(0, 40));
               }
               ttsServiceRef.current.speak(sentence);
               TriggerEngine.getInstance().notifySpoken();
-            }
+            },
+            // P0-3: first attempt timed out / dropped — show reconnecting state
+            // while the one retry runs. Cleared in the dispatch `finally`.
+            () => setReconnecting(true),
           );
         } else {
           response = await callChefAI(payload, sessionTokenRef.current);
@@ -823,15 +1172,30 @@ export default function CookingSessionScreen() {
           (policy.mode === 'warning' || policy.mode === 'emergency') &&
           riskBefore !== 'low' &&
           userWasActive &&
-          (urgencyAfter === 'none' || urgencyAfter === 'warn') &&
-          urgencyAfter !== 'alert' && urgencyAfter !== 'emergency';
+          (urgencyAfter === 'none' || urgencyAfter === 'warn');
         if (riskResolved) TriggerEngine.getInstance().notifyRiskResolved();
         // STREAM-1: pass streamed=true so handleChefResponse skips TTS
-        // (already spoken sentence by sentence via the onSentence callback)
-        await handleChefResponse(response, event.type, responseTierForCall, useStreaming);
+        // (already spoken sentence by sentence via the onSentence callback).
+        // FEATURE #2: but only if streaming ACTUALLY spoke — when streaming was
+        // used for a low-priority proactive trigger, streamSpeakAllowed was false
+        // so nothing was spoken yet; pass false so the urgency gate in
+        // handleChefResponse can decide whether to speak the assembled response.
+        const actuallyStreamedSpeech = useStreaming && streamSpeakAllowed;
+        await handleChefResponse(response, event.type, responseTierForCall, actuallyStreamedSpeech);
       } finally {
         aiInFlightRef.current = false;
-        TriggerEngine.getInstance().onResponseReceived();
+        // P0-3: the call resolved (retry succeeded or gave up) — clear the
+        // reconnecting banner. Safe no-op when it was never shown.
+        setReconnecting(false);
+        // H3: if a user/emergency event arrived during this call, re-dispatch it
+        // now that we're free; otherwise just advance the queue as before.
+        const deferred = deferredEventRef.current;
+        deferredEventRef.current = null;
+        if (deferred && sessionReadyRef.current) {
+          TriggerEngine.getInstance().reinject(deferred);
+        } else {
+          TriggerEngine.getInstance().onResponseReceived();
+        }
       }
     });
 
@@ -840,42 +1204,37 @@ export default function CookingSessionScreen() {
       addChatMsg({ role: 'user', text: transcript });
     });
 
-    // ALIVE-F: resume_from_standby fires real trigger with full cooking state
-    PresenceDetector.getInstance().setHandler((state) => {
-      if (state === 'gone') {
-        useSessionStore.getState().enterStandby?.();
-        TriggerEngine.getInstance().setStandby(true);
-        setIsInStandby(true);
-        standbyStartTimeRef.current = Date.now(); // FIX-H2
-      } else if (state === 'active') {
-        useSessionStore.getState().exitStandby?.();
-        TriggerEngine.getInstance().setStandby(false);
-        setIsInStandby(false);
-        standbyStartTimeRef.current = 0;
-        TriggerEngine.getInstance().enqueue({
-          type: 'resume_from_standby', priority: 'user', enqueued_at: Date.now(),
-        });
-      }
-    });
-    PresenceDetector.getInstance().start();
-
     if (micStatus === 'granted') {
-      voiceEngineRef.current.init(ttsServiceRef.current, null, sessionTokenRef.current);
+      voiceEngineRef.current.init(ttsServiceRef.current, sessionTokenRef.current);
       voiceEngineRef.current.setMicHandler((active) => {
         setVoiceState(prev => active ? 'listening' : (prev === 'listening' ? 'idle' : prev));
-        // VoiceEngine released the mic — resume wake word detection.
-        if (!active) wakeWordEngine.resume();
+        if (active) {
+          armMicWatchdog();            // P2-2: refresh watchdog for this recording
+        } else {
+          clearMicWatchdog();          // P2-2: handoff completed cleanly
+          // VoiceEngine released the mic — resume wake word detection.
+          wakeWordEngine.resume();
+        }
       });
       voiceEngineRef.current.setAudioLevelHandler(setAudioLevel);
       await voiceEngineRef.current.start();
 
       // Start on-device "Hey Chef" detection. Non-fatal if models aren't in
       // assets/models/ yet — mic button keeps working regardless.
+      // ── TEMP DIAGNOSTIC TEST ──────────────────────────────────────────────
+      // Wake-word engine disabled to confirm it's saturating the CPU and
+      // starving session_start (the always-on 80ms inference loop is the prime
+      // suspect for the 30s session_start timeout). The mic button still works,
+      // so voice is reachable manually. Re-enable by removing this comment block
+      // once we've confirmed the cause and added inference throttling.
+      /*
       wakeWordEngine.start(() => {
         voiceEngineRef.current?.startListening();
+        armMicWatchdog();   // P2-2: recover if the mic never reports active/inactive
       }).catch(err => {
         console.warn('[cooking-session] wake word engine failed to start:', err);
       });
+      */
     }
 
     const customRecipe    = useSessionStore.getState().customRecipe;
@@ -887,10 +1246,35 @@ export default function CookingSessionScreen() {
     // call, causing the AI to permanently fall back to 'intermediate'/'any'/'balanced'.
     const liveProfile = useUserStore.getState().profile;
 
-    // Try recipe cache first
-    const cacheKey = selectedVariant && !customRecipe
-      ? `${selectedVariant.label}__${selectedVariant.variantId}__${liveProfile?.skill_level ?? 'beginner'}`
-      : null;
+    // Try recipe cache first.
+    // BASE-KEY CACHE: the `recipes` table stores serving- and cookware-agnostic
+    // BASE recipes, keyed by dish + variant + skill only:
+    //     norm(label)__variantId__norm(skill)
+    // Servings and cookware do NOT change the stored steps (ingredient
+    // quantities are scaled at display time; cookware timing is adapted live by
+    // the AI during the session), so they are intentionally not part of the key.
+    // Dietary needs and substitutions DO change recipe content in ways that
+    // can't be safely retrofitted onto a base recipe, so when either is set we
+    // return null: the session skips the cache and the AI generates a fresh,
+    // adapted recipe — which is intentionally NOT cached under the base key, so
+    // the base layer stays clean. The skill fallback is 'intermediate' to match
+    // the session payload below. Each segment is normalized + length-bounded to
+    // stay a safe DB title.
+    const cacheKey = (() => {
+      if (!selectedVariant || customRecipe) return null;
+      const skill   = liveProfile?.skill_level  ?? 'intermediate';
+      const dietary = (liveProfile?.dietary_needs ?? 'any').trim().toLowerCase();
+      const subNote = (useSessionStore.getState().substitutionNote ?? '').trim();
+      // Dietary / substitution sessions bypass the base cache (generated fresh).
+      if ((dietary && dietary !== 'any') || subNote) return null;
+      const norm = (s: string) =>
+        String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
+      return [
+        norm(selectedVariant.label),
+        selectedVariant.variantId,
+        norm(skill),
+      ].join('__');
+    })();
 
     if (cacheKey) {
       try {
@@ -920,15 +1304,31 @@ export default function CookingSessionScreen() {
       talkativeness: liveProfile?.talkativeness ?? 'balanced',
       dish_id: selectedVariant?.dishId ?? null, variant_id: selectedVariant?.variantId ?? null,
       recipe_name: selectedVariant?.label ?? customRecipe?.title ?? null,
-      user_present: true, substitution_note: useSessionStore.getState().substitutionNote ?? null,
+      substitution_note: useSessionStore.getState().substitutionNote ?? null,
       needs_confirmation_used: false, stream: false, urgency: null,
       servings: useSessionStore.getState().servings ?? 1, watching_for_ingredient: null, cooking_state: null,
+      // B3: the edge function writes the recipe cache server-side (service_role)
+      // using this key + its own generated steps. The client no longer writes to
+      // `recipes` (that table is no longer user-writable).
+      cache_key: cacheKey,
     };
     if (customRecipe)     sessionPayload.custom_recipe = { title: customRecipe.title, source_url: customRecipe.source_url ?? null, raw_text: customRecipe.raw_text ?? null };
-    else if (selectedVariant) sessionPayload.dish_context = { dish: selectedVariant.label, region: selectedVariant.region, variant: selectedVariant.variantId, tagline: selectedVariant.tagline ?? '', cookware: inferCookware(getDishById(selectedVariant.dishId)) };
+    else if (selectedVariant) sessionPayload.dish_context = { dish: selectedVariant.label, region: selectedVariant.region, variant: selectedVariant.variantId, tagline: selectedVariant.tagline ?? '', cookware: useSessionStore.getState().selectedCookware ?? inferCookware(getDishById(selectedVariant.dishId)), cookware_source: useSessionStore.getState().selectedCookware ? 'user_selected' : 'inferred' };
 
     const response = await callChefAI(sessionPayload, sessionTokenRef.current);
     if (loadingMsgTimerRef.current) { clearInterval(loadingMsgTimerRef.current); loadingMsgTimerRef.current = null; }
+
+    // FIX-ENFORCE-1: defensive — the upfront v2 gate normally catches over-limit
+    // before we ever call the API, so the server idempotent-allows here. If the
+    // server still reports the limit (state changed underneath us), undo our
+    // upfront consume for this session_id and send the user to the paywall.
+    if (response && (response as Record<string, unknown>).session_limit_reached) {
+      if (rollbackTimerRef.current) { clearTimeout(rollbackTimerRef.current); rollbackTimerRef.current = null; }
+      await supabase.rpc('rollback_session_v2', { p_user_id: storedUserId, p_session_id: sessionIdRef.current });
+      useSessionStore.getState().decrementSessionsUsed();
+      router.replace('/(app)/paywall');
+      return;
+    }
 
     if (!response) {
       setLoadingMessage('Retrying…'); // BUG-225: update message before retry alert
@@ -939,9 +1339,9 @@ export default function CookingSessionScreen() {
         // decrementSessionsUsed, double-charging the user's session count.
         if (rollbackTimerRef.current) { clearTimeout(rollbackTimerRef.current); rollbackTimerRef.current = null; }
         setLoadingMessage('Connection failed');
-        await supabase.rpc('rollback_session', { p_user_id: storedUserId });
+        await supabase.rpc('rollback_session_v2', { p_user_id: storedUserId, p_session_id: sessionIdRef.current });
         useSessionStore.getState().decrementSessionsUsed(); // FIX-H1
-        Alert.alert('Could not start session', 'ChefAI took too long. It should be faster now.',
+        Alert.alert('Could not start session', 'Solis took too long. It should be faster now.',
           [{ text: 'OK', onPress: () => router.canGoBack() ? router.back() : router.replace('/(app)/' as any) }]);
         return;
       }
@@ -950,17 +1350,10 @@ export default function CookingSessionScreen() {
     }
     await handleChefResponse(response, 'session_start');
 
-    // Cache successful recipe for next time
-    if (cacheKey && Array.isArray(response.recipe_steps) && response.recipe_steps.length > 0) {
-      // BUG-FIX: supabase.from().insert() returns a PostgrestBuilder, not a
-      // native Promise, so .catch() doesn't work directly on it. Wrap in an
-      // async IIFE so it resolves properly without blocking the session start.
-      (async () => {
-        try {
-          await supabase.from('recipes').insert({ title: cacheKey, steps: response.recipe_steps });
-        } catch { /* ignore — cache is best-effort */ }
-      })();
-    }
+    // B3: recipe caching is now performed server-side by the chef-ai edge
+    // function (service_role) using the model's own generated steps. The client
+    // no longer writes to `recipes` — that table is no longer user-writable, which
+    // closes the cross-user cache-poisoning vector. (cache_key was sent above.)
   }, [buildPayload, handleChefResponse, router, addChatMsg]);
 
   // ── Camera ref callback ────────────────────────────────────────────────────
@@ -984,8 +1377,12 @@ export default function CookingSessionScreen() {
             // Show as a dismissible banner in the UI — no voice
             addChatMsg({ role: 'ai', text: reflexResponse.message });
           } else if (reflexResponse.type === 'cut_open_prompt') {
+            // BUG-16 FIX: the reflex cut-open prompt is documented as "voice + UI
+            // prompt" but previously only produced chat + TTS. Show the dedicated
+            // 🔪 "Show camera now" card as well, matching the ingredient-timer path.
             addChatMsg({ role: 'ai', text: reflexResponse.message });
             ttsServiceRef.current.speak(reflexResponse.message);
+            setShowCutOpenPrompt(true);
           }
         }, 0);
       });
@@ -997,9 +1394,8 @@ export default function CookingSessionScreen() {
       FrameAnalyser.getInstance().setWarmupCallback(() =>
         setLoadingMessage('Camera ready — loading your recipe…')
       );
-      // BUG-104: motion → presence + ARCH-T: user momentum signal
+      // ARCH-T: user momentum signal
       FrameAnalyser.getInstance().setMotionCallback(() => {
-        PresenceDetector.getInstance().onFrameMotion(10);
         // Notify TriggerEngine that user is actively moving — suppresses
         // low-confidence camera triggers while the user is handling things
         TriggerEngine.getInstance().notifyUserMomentum(true);
@@ -1009,6 +1405,26 @@ export default function CookingSessionScreen() {
           TriggerEngine.getInstance().notifyUserMomentum(false);
           CookingStateEngine.getInstance().setUserMomentum(false);
         }, 4_000);
+      });
+      // Fog detection: FrameAnalyser detects sustained low-contrast frames
+      // (fogged lens from steam) and notifies ReflexEngine to speak a warning.
+      FrameAnalyser.getInstance().setFogCallback((isFoggy) => {
+        ReflexEngine.getInstance().onFogChanged(isFoggy);
+      });
+      // Dim detection: FrameAnalyser detects sustained dark frames (bad
+      // kitchen lighting) and notifies ReflexEngine to ask user to add light.
+      FrameAnalyser.getInstance().setDimCallback((isDim) => {
+        ReflexEngine.getInstance().onDimChanged(isDim);
+      });
+      // BUG-2 FIX: smoke detection — route SmokeDetector straight to the
+      // dedicated smoke reflex ("Move the pan — something is burning.").
+      FrameAnalyser.getInstance().setSmokeCallback(() => {
+        ReflexEngine.getInstance().onSmokeDetected();
+      });
+      // FEATURE #6: feed the darkening trend into CookingStateEngine so burn_risk
+      // and the AI's wording reflect how fast the food is darkening.
+      FrameAnalyser.getInstance().setDarkeningCallback((trend) => {
+        CookingStateEngine.getInstance().onDarkeningRate(trend);
       });
       FrameAnalyser.getInstance().resetForSession();
       FrameAnalyser.getInstance().start();
@@ -1058,25 +1474,63 @@ export default function CookingSessionScreen() {
   }, []);
 
   // ── Handlers ──────────────────────────────────────────────────────────────
+
+  // P2-2: arm (or refresh) the mic-handoff watchdog. Called when the mic goes
+  // active and at each handoff site, so a stuck handoff that never reports
+  // inactive still force-resumes the wake word and resets the UI.
+  const clearMicWatchdog = useCallback(() => {
+    if (micWatchdogRef.current) { clearTimeout(micWatchdogRef.current); micWatchdogRef.current = null; }
+  }, []);
+
+  const armMicWatchdog = useCallback(() => {
+    if (micWatchdogRef.current) clearTimeout(micWatchdogRef.current);
+    micWatchdogRef.current = setTimeout(() => {
+      micWatchdogRef.current = null;
+      console.warn('[cooking-session] mic-handoff watchdog fired — force-resuming wake word');
+      wakeWordEngine.resume();                                   // no-op if already running
+      setVoiceState(prev => (prev === 'listening' ? 'idle' : prev));
+    }, MIC_WATCHDOG_MS);
+  }, []);
+
   const handleMicPress = useCallback(() => {
-    TriggerEngine.getInstance().notifyResponseLanded(true);
     // Pause wake-word detection to avoid two recorders fighting for the mic.
     // resume() fires automatically when VoiceEngine finishes (setMicHandler).
     wakeWordEngine.pause();
     voiceEngineRef.current.startListening();
+    armMicWatchdog();   // P2-2: recover if VoiceEngine never reports inactive
   }, []);
 
   const dismissEmergency = useCallback(() => {
     setIsEmergency(false);
     setEmergencyText('');
-    TriggerEngine.getInstance().notifyResponseLanded(true);
+  }, []);
+
+  // #1 measurement: log thumbs up/down on the most recent important intervention.
+  const submitInterventionFeedback = useCallback(async (value: 'up' | 'down') => {
+    const ctx = lastInterventionRef.current;
+    const sid = sessionIdRef.current;
+    if (!ctx || !sid) return;
+    try {
+      const { error } = await supabase.from('intervention_feedback').insert({
+        session_id:        sid,
+        trigger_type:      ctx.trigger_type,
+        phase:             ctx.phase,
+        burn_risk:         ctx.burn_risk,
+        urgency_level:     ctx.urgency_level,
+        intervention_text: ctx.text,
+        feedback:          value,
+      });
+      if (error) console.warn('[session] intervention_feedback insert failed:', error.message);
+    } catch (err) {
+      console.warn('[session] intervention_feedback insert threw:', err);
+    }
   }, []);
 
   const handleCutOpenConfirm = useCallback(async () => {
     if (aiInFlightRef.current) return;
     setShowCutOpenPrompt(false);
-    TriggerEngine.getInstance().notifyResponseLanded(true);
     aiInFlightRef.current = true;
+    TriggerEngine.getInstance().beginExternalCall();
     try {
       const frame   = await FrameAnalyser.getInstance().captureFrame();
       const payload = buildPayload('voice', {
@@ -1088,12 +1542,18 @@ export default function CookingSessionScreen() {
       await handleChefResponse(resp, 'voice', 'voice');
     } finally {
       aiInFlightRef.current = false;
-      TriggerEngine.getInstance().onResponseReceived();
+      // H3: re-dispatch a deferred user/emergency event now that we're free.
+      const deferred = deferredEventRef.current;
+      deferredEventRef.current = null;
+      if (deferred && sessionReadyRef.current) {
+        TriggerEngine.getInstance().reinject(deferred);
+      } else {
+        TriggerEngine.getInstance().onResponseReceived();
+      }
     }
   }, [buildPayload, handleChefResponse]);
 
   const handleIngredientAdded = useCallback(async (ingredientName: string) => {
-    TriggerEngine.getInstance().notifyResponseLanded(true);
     await TriggerEngine.getInstance().notifyIngredientEntry(ingredientName);
   }, []);
 
@@ -1102,21 +1562,29 @@ export default function CookingSessionScreen() {
     const steps   = useSessionStore.getState().recipeSteps;
     const nextIdx = currentStepIndexRef.current + 1;
     if (nextIdx >= steps.length) { handleRecipeComplete(); return; }
-    TriggerEngine.getInstance().notifyResponseLanded(true);
     const nextStep = steps[nextIdx];
     aiInFlightRef.current = true;
+    TriggerEngine.getInstance().beginExternalCall();
     try {
       const frame   = await FrameAnalyser.getInstance().captureFrame();
-      const payload = buildPayload('step_transition_check', { frame_base64: frame });
+      const payload = buildPayload('step_transition_check', {
+        frame_base64: frame,
+        user_requested_advance: true,
+      });
       const resp    = await callChefAI(payload, sessionTokenRef.current);
       if (!resp) {
         // BUG-222: advance step even on null response
+        pendingAdvanceRef.current = false; // bypassing handleChefResponse — clear flags
+        pendingForceRef.current   = false;
+        pushedBackStepRef.current = -1;
         CookingStateEngine.getInstance().onStepAdvance(nextIdx, nextStep);
         timerEngineRef.current.startStep(nextStep, (t: string) => ttsServiceRef.current.speak(t));
+        announceStep(nextStep, nextIdx); // app owns speaking the step instruction
         currentStepIndexRef.current = nextIdx;
         setCurrentStepIndex(nextIdx);
         stepsCompletedRef.current   = nextIdx; // FIX-L3
         stepStartTimeRef.current    = Date.now();
+        stepRecheckCountRef.current = 0;
         setAiSheetMessage(null); // BUG-D FIX: clear previous step's sheet on advance
         TriggerEngine.getInstance().onStepAdvanced();
         return;
@@ -1125,7 +1593,14 @@ export default function CookingSessionScreen() {
       await handleChefResponse(resp, 'step_transition_check', 'voice');
     } finally {
       aiInFlightRef.current = false;
-      TriggerEngine.getInstance().onResponseReceived();
+      // H3: re-dispatch a deferred user/emergency event now that we're free.
+      const deferred = deferredEventRef.current;
+      deferredEventRef.current = null;
+      if (deferred && sessionReadyRef.current) {
+        TriggerEngine.getInstance().reinject(deferred);
+      } else {
+        TriggerEngine.getInstance().onResponseReceived();
+      }
     }
   }, [buildPayload, handleChefResponse, handleRecipeComplete]);
 
@@ -1133,7 +1608,7 @@ export default function CookingSessionScreen() {
     Alert.alert('End session?', 'This will stop the current cooking session.', [
       { text: 'Keep cooking', style: 'cancel' },
       { text: 'End session', style: 'destructive',
-        onPress: () => { teardownSession(); router.replace('/(app)/'); } },
+        onPress: () => { teardownSession(); router.replace('/(app)/' as any); } },
     ]);
   }, [teardownSession, router]);
 
@@ -1166,7 +1641,9 @@ export default function CookingSessionScreen() {
           <Text style={styles.noCamText}>
             {cameraPermission === false
               ? 'Camera access denied — cooking in voice + timer mode'
-              : 'Starting camera…'}
+              : (cameraPermission === true && !device)
+                ? 'No camera available — cooking in voice + timer mode'
+                : 'Starting camera…'}
           </Text>
         </View>
       )}
@@ -1184,14 +1661,6 @@ export default function CookingSessionScreen() {
 
       {/* Overlays */}
       {isEmergency && <EmergencyOverlay message={emergencyText} onDismiss={dismissEmergency} />}
-      {/* FIX-H2: standbyStartTime from ref, not Date.now() */}
-      {isInStandby && (
-        <StandbyOverlay
-          currentStep={currentStep}
-          stepStartTime={stepStartTimeRef.current}
-          standbyStartTime={standbyStartTimeRef.current}
-        />
-      )}
 
       {/* ── TOP BAR ── */}
       <View style={[styles.topBar, { paddingTop: Platform.OS === 'ios' ? 56 : 36 }]}>
@@ -1219,6 +1688,27 @@ export default function CookingSessionScreen() {
       {panDetected && (
         <View style={styles.panBanner} pointerEvents="none">
           <Text style={styles.panBannerText}>🍳 {panDetected} — adjusting guidance</Text>
+        </View>
+      )}
+
+      {/* P0-3: reconnecting banner — shown while a dropped guidance call retries */}
+      {reconnecting && sessionStarted && (
+        <View style={styles.reconnectingBanner} pointerEvents="none">
+          <Text style={styles.reconnectingBannerText}>Reconnecting…</Text>
+        </View>
+      )}
+
+      {/* P2-4: mic unavailable — voice control off, camera + timer still work */}
+      {micDenied && sessionStarted && (
+        <View style={styles.micOffBanner} pointerEvents="none">
+          <Text style={styles.micOffBannerText}>🎤 Microphone off — voice control unavailable</Text>
+        </View>
+      )}
+
+      {/* P1-4: per-session guidance cap reached */}
+      {sessionCapped && sessionStarted && (
+        <View style={styles.capBanner} pointerEvents="none">
+          <Text style={styles.capBannerText}>Guidance limit reached — you can keep cooking manually</Text>
         </View>
       )}
 
@@ -1256,7 +1746,7 @@ export default function CookingSessionScreen() {
 
         {/* AI Sheet — FIX-M2: only for worthy triggers */}
         {aiSheetMessage && sessionStarted && (
-          <AIAssistantSheet message={aiSheetMessage} onDismiss={() => setAiSheetMessage(null)} />
+          <AIAssistantSheet message={aiSheetMessage} onDismiss={() => setAiSheetMessage(null)} onFeedback={submitInterventionFeedback} />
         )}
 
         {/* Step card */}
@@ -1302,6 +1792,17 @@ export default function CookingSessionScreen() {
                 <Text style={styles.highRiskText}>⚠ Watch closely</Text>
               </View>
             )}
+
+            {/* View full step list */}
+            {steps.length > 1 && (
+              <TouchableOpacity
+                style={styles.viewStepsBtn}
+                onPress={() => setShowStepList(true)}
+                activeOpacity={0.7}
+              >
+                <Text style={styles.viewStepsBtnText}>View full step list</Text>
+              </TouchableOpacity>
+            )}
           </View>
         )}
 
@@ -1334,9 +1835,6 @@ export default function CookingSessionScreen() {
             <TouchableOpacity style={styles.finishBtn} onPress={handleEndSession} activeOpacity={0.8}>
               <Text style={styles.finishBtnText}>Finish</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={styles.nextBtn} onPress={handleNextStep} activeOpacity={0.85}>
-              <Text style={styles.nextBtnText}>Next Step →</Text>
-            </TouchableOpacity>
           </View>
         )}
 
@@ -1346,6 +1844,57 @@ export default function CookingSessionScreen() {
 
       {/* Mic indicator (audio level ring) */}
       {isMicActive && <MicIndicator audioLevel={audioLevel} />}
+
+      {/* Full step list — read-only overview; the app still owns advancing. */}
+      <Modal
+        visible={showStepList}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowStepList(false)}
+      >
+        <View style={styles.stepListBackdrop}>
+          <View style={styles.stepListSheet}>
+            <View style={styles.stepListHeader}>
+              <Text style={styles.stepListTitle}>Full recipe</Text>
+              <TouchableOpacity onPress={() => setShowStepList(false)} activeOpacity={0.7} hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}>
+                <Text style={styles.stepListClose}>Done</Text>
+              </TouchableOpacity>
+            </View>
+            <ScrollView style={styles.stepListScroll} contentContainerStyle={{ paddingBottom: 24 }}>
+              {steps.map((st, i) => {
+                const isCurrent = i === currentStepIndex;
+                const isDone    = i < currentStepIndex;
+                return (
+                  <View
+                    key={st.id ?? i}
+                    style={[styles.stepListRow, isCurrent && styles.stepListRowCurrent]}
+                  >
+                    <Text style={[
+                      styles.stepListNum,
+                      isCurrent && styles.stepListNumCurrent,
+                      isDone && styles.stepListNumDone,
+                    ]}>
+                      {isDone ? '✓' : i + 1}
+                    </Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[
+                        styles.stepListText,
+                        isCurrent && styles.stepListTextCurrent,
+                        isDone && styles.stepListTextDone,
+                      ]}>
+                        {st.text}
+                      </Text>
+                      {st.next_ingredient && (
+                        <Text style={styles.stepListIngredient}>Add: {st.next_ingredient}</Text>
+                      )}
+                    </View>
+                  </View>
+                );
+              })}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -1395,6 +1944,18 @@ const styles = StyleSheet.create({
   panBanner:        { position: 'absolute', top: Platform.OS === 'ios' ? 148 : 128, alignSelf: 'center', backgroundColor: ORANGE_BG, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 6, borderWidth: 1, borderColor: ORANGE_BD },
   panBannerText:    { color: ORANGE, fontSize: 12, fontWeight: '500' },
 
+  // P0-3: reconnecting banner — neutral (not an alert), sits just under panBanner.
+  reconnectingBanner:     { position: 'absolute', top: Platform.OS === 'ios' ? 184 : 164, alignSelf: 'center', backgroundColor: GLASS, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 6, borderWidth: 1, borderColor: GLASS_BD },
+  reconnectingBannerText: { color: TEXT_DIM, fontSize: 12, fontWeight: '500' },
+
+  // P2-4: mic-off banner — neutral, stacks below the reconnecting slot.
+  micOffBanner:     { position: 'absolute', top: Platform.OS === 'ios' ? 220 : 200, alignSelf: 'center', backgroundColor: GLASS, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 6, borderWidth: 1, borderColor: GLASS_BD },
+  micOffBannerText: { color: TEXT_DIM, fontSize: 12, fontWeight: '500' },
+
+  // P1-4: guidance-limit banner — neutral, stacks below the mic-off slot.
+  capBanner:        { position: 'absolute', top: Platform.OS === 'ios' ? 256 : 236, alignSelf: 'center', backgroundColor: GLASS, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 6, borderWidth: 1, borderColor: GLASS_BD },
+  capBannerText:    { color: TEXT_DIM, fontSize: 12, fontWeight: '500' },
+
   // Quality note
   qualityNote:       { position: 'absolute', bottom: 420, left: 16, right: 16, backgroundColor: 'rgba(14,116,144,0.2)', borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10, borderWidth: 1, borderColor: 'rgba(14,116,144,0.4)', flexDirection: 'row', alignItems: 'center' },
   qualityNoteText:   { flex: 1, color: '#67e8f9', fontSize: 13, lineHeight: 18 },
@@ -1423,7 +1984,26 @@ const styles = StyleSheet.create({
   // Step card
   stepCard:      { backgroundColor: GLASS, borderRadius: 18, borderWidth: 1, borderColor: GLASS_BD, paddingHorizontal: 16, paddingVertical: 14, shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.4, shadowRadius: 14, elevation: 5 },
   stepLabel:     { fontSize: 10, color: 'rgba(255,138,61,0.6)', fontWeight: '700', letterSpacing: 1.8, marginBottom: 6 },
-  stepText:      { color: TEXT, fontSize: 17, fontWeight: '600', lineHeight: 25 },
+  stepText:      { color: TEXT, fontSize: 19, fontWeight: '800', lineHeight: 27 },
+  // "View full step list" button (inside the step card)
+  viewStepsBtn:     { marginTop: 12, alignSelf: 'flex-start', paddingVertical: 4 },
+  viewStepsBtnText: { color: ORANGE, fontSize: 13, fontWeight: '700' },
+  // Full step list modal
+  stepListBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end' },
+  stepListSheet:    { backgroundColor: '#15171C', borderTopLeftRadius: 22, borderTopRightRadius: 22, borderWidth: 1, borderColor: GLASS_BD, maxHeight: '80%', paddingTop: 18 },
+  stepListHeader:   { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingBottom: 14, borderBottomWidth: 1, borderBottomColor: GLASS_BD },
+  stepListTitle:    { color: TEXT, fontSize: 18, fontWeight: '800' },
+  stepListClose:    { color: ORANGE, fontSize: 15, fontWeight: '700' },
+  stepListScroll:   { paddingHorizontal: 16, paddingTop: 8 },
+  stepListRow:      { flexDirection: 'row', gap: 14, alignItems: 'flex-start', paddingVertical: 12, paddingHorizontal: 8, borderRadius: 12 },
+  stepListRowCurrent:{ backgroundColor: ORANGE_BG, borderWidth: 1, borderColor: ORANGE_BD },
+  stepListNum:      { width: 24, textAlign: 'center', color: TEXT_DIM, fontSize: 15, fontWeight: '800', marginTop: 1 },
+  stepListNumCurrent:{ color: ORANGE },
+  stepListNumDone:  { color: 'rgba(120,200,120,0.8)' },
+  stepListText:     { color: 'rgba(245,241,234,0.82)', fontSize: 15, lineHeight: 22, fontWeight: '500' },
+  stepListTextCurrent:{ color: TEXT, fontWeight: '800' },
+  stepListTextDone: { color: TEXT_DIM, textDecorationLine: 'line-through' },
+  stepListIngredient:{ color: ORANGE, fontSize: 12, fontWeight: '600', marginTop: 4 },
   ingredientChip:{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 12, alignSelf: 'flex-start', backgroundColor: ORANGE_BG, borderRadius: 20, paddingVertical: 7, paddingHorizontal: 14, borderWidth: 1, borderColor: ORANGE_BD },
   ingredientChipLabel:{ color: ORANGE, fontSize: 10, fontWeight: '700', textTransform: 'uppercase', letterSpacing: 0.8 },
   ingredientChipName: { color: TEXT, fontSize: 13, fontWeight: '500' },

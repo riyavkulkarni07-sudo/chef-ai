@@ -21,7 +21,6 @@ import { AppState } from 'react-native';
 import { TriggerEngine } from './TriggerEngine';
 import { ResponsePolicyEngine } from './ResponsePolicyEngine';
 import { CookingStateEngine } from './CookingStateEngine';
-import { PresenceDetector } from './PresenceDetector';
 import type { TTSService } from '../services/tts';
 import { callSTTEdgeFunction } from '../services/tts';
 import { supabase } from '../services/supabase';
@@ -34,10 +33,6 @@ const SILENCE_DURATION_MS  = 700;
 const MIN_SPEECH_MS        = 400;
 // LATENCY-FIX: 7s max. Most cooking questions are 2-4 seconds.
 const MAX_RECORDING_MS     = 7_000;
-
-const RESUME_PHRASES = [
-  "i'm back", "im back", "continue", "resume", "i am back", "let's continue",
-];
 
 // ARCH-M: patterns that signal the AI made a correction-worthy mistake.
 const CORRECTION_PATTERNS = [
@@ -52,7 +47,6 @@ export class VoiceEngine {
   private userToken        = '';
   private ttsService:       TTSService | null       = null;
   private triggerEngine    = TriggerEngine.getInstance();
-  private presenceDetector = PresenceDetector.getInstance();
   private onMicStateChange: ((active: boolean) => void) | null = null;
   private onAudioLevel:     ((level: number) => void) | null   = null;
   private appStateSubscription: any = null;
@@ -60,7 +54,6 @@ export class VoiceEngine {
 
   init(
     ttsService: TTSService,
-    _presenceDetector: any, // kept for call-site compat — uses the singleton
     userToken: string,
     _frameAnalyser?: unknown,
   ): void {
@@ -103,9 +96,7 @@ export class VoiceEngine {
       return;
     }
 
-    // Voice activity resets the presence detector — the user is clearly here.
-    this.presenceDetector.onVoiceActivity();
-
+    // Voice activity confirms the user is here.
     this.isRecording = true;
     this.onMicStateChange?.(true);
     await this.ttsService?.prepareForRecording();
@@ -219,27 +210,9 @@ export class VoiceEngine {
     }
   }
 
-  pauseSession(): void {
-    this.presenceDetector.onPauseCommand();
-    this.triggerEngine.setPaused(true);
-  }
-
-  resumeSession(): void {
-    this.presenceDetector.onResumeCommand();
-    this.triggerEngine.setPaused(false);
-    this.triggerEngine.enqueueStepCheck();
-  }
-
   // ── handleTranscript ───────────────────────────────────────────────────────
 
   private async handleTranscript(transcript: string): Promise<void> {
-    const lower = transcript.toLowerCase().trim();
-
-    if (RESUME_PHRASES.some(phrase => lower.includes(phrase))) {
-      this.resumeSession();
-      return;
-    }
-
     // Pass cooking phase to classifyVoiceIntent for context-aware intent.
     const currentState = CookingStateEngine.getInstance().get();
     const cookingPhase = currentState?.inferred.current_phase ?? 'idle';
